@@ -412,11 +412,17 @@ pub struct NewFolder {
     #[serde(default)]
     pub game_from_subfolder: bool,
     #[serde(default)]
+    pub game_from_file_name: bool,
+    #[serde(default)]
+    pub file_name_pattern: Option<String>,
+    #[serde(default)]
     pub subfolder_games: Vec<SubfolderGame>,
     #[serde(default)]
     pub title_template: Option<String>,
     #[serde(default)]
     pub tag_ids: Vec<i64>,
+    #[serde(default)]
+    pub collection: Option<String>,
     #[serde(default)]
     pub watch_mode: crate::config::WatchMode,
     /// Upload what is already there, instead of leaving it as baseline.
@@ -458,18 +464,58 @@ pub struct FolderSummary {
     /// Whether the folder's path is on a network drive, for the dialog to say
     /// what "automatically" chose.
     pub network: bool,
-    /// Each subfolder and its game, for a folder that keeps one per game.
-    /// Empty otherwise.
+    /// Each subfolder and its game, for a folder that keeps one per game; or
+    /// each name read from its files and its game, for a folder that names
+    /// files after their game. Empty otherwise.
     pub subfolders: Vec<SubfolderStatus>,
+    /// The title of the collection its videos are added to, from Fireshare's
+    /// latest list. None with no collection, or one that list does not have.
+    pub collection_title: Option<String>,
+    /// The folder's collection is missing from a list that would have it:
+    /// deleted, or no longer offered to this account. Its videos wait.
+    pub collection_gone: bool,
 }
 
-/// Everything a folder card shows about one folder.
-fn summarise(state: &AppState, folder: WatchedFolder, present_count: i64) -> Result<FolderSummary> {
-    let subfolders = if folder.game_from_subfolder {
-        games::status(&folder, state.options.snapshot().options.as_ref())
-    } else {
-        Vec::new()
+/// The pattern a folder is to keep, tidied, and refused when it cannot read a
+/// game. Checked only while the folder reads names with it; otherwise it is
+/// kept as typed, so turning the mode back on finds it.
+fn tidy_pattern(game_from_file_name: bool, pattern: Option<String>) -> Result<Option<String>> {
+    let pattern = pattern.map(|p| p.trim().to_string()).filter(|p| !p.is_empty());
+    if game_from_file_name {
+        crate::file_names::Pattern::parse(pattern.as_deref().unwrap_or(crate::file_names::DEFAULT))
+            .map_err(AppError::Storage)?;
+    }
+    Ok(pattern)
+}
+
+fn tidy_collection(collection: Option<String>) -> Option<String> {
+    collection.map(|c| c.trim().to_string()).filter(|c| !c.is_empty())
+}
+
+/// Everything a folder card shows about one folder. `present` is what is in
+/// it on disk right now.
+fn summarise(
+    state: &AppState,
+    folder: WatchedFolder,
+    present: &[(String, i64, i64)],
+    present_count: i64,
+) -> Result<FolderSummary> {
+    let library = state.options.snapshot().options;
+    let subfolders = match games::source(&folder) {
+        games::Source::Subfolder => games::status(&folder, library.as_ref()),
+        games::Source::FileName => games::names_status(
+            &folder,
+            present.iter().map(|(p, _, _)| std::path::Path::new(p.as_str())),
+            library.as_ref(),
+        ),
+        games::Source::Folder => Vec::new(),
     };
+    let offered = folder
+        .collection
+        .as_deref()
+        .and_then(|uuid| library.as_ref().map(|l| (l.collection(uuid), l.collections.is_some())));
+    let collection_title = offered.and_then(|(c, _)| c.map(|c| c.title.clone()));
+    let collection_gone = matches!(offered, Some((None, true)));
     let counts = state.ledger.counts(&folder.id)?;
     let last_upload_at = state.ledger.last_upload_at(&folder.id)?;
     let reasons = state.ledger.held_reasons(&folder.id)?;
@@ -499,6 +545,8 @@ fn summarise(state: &AppState, folder: WatchedFolder, present_count: i64) -> Res
         scanned_every: scanning.then_some(SCAN_EVERY.as_secs()),
         network,
         subfolders,
+        collection_title,
+        collection_gone,
     })
 }
 
@@ -527,10 +575,88 @@ pub fn list_subfolders(
         game_from_subfolder: true,
         subfolder_games: games::tidy_choices(subfolder_games),
         title_template: None,
+        game_from_file_name: false,
+        file_name_pattern: None,
+        collection: None,
         tag_ids: Vec::new(),
         watch_mode: crate::config::WatchMode::Auto,
     };
     games::status(&probe, state.options.snapshot().options.as_ref())
+}
+
+/// What a file name pattern finds in a folder, for the settings dialog.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FileNameGames {
+    /// Each name read from the folder's files, with the game it would send
+    /// them as, and any chosen name none of them has any more.
+    pub names: Vec<SubfolderStatus>,
+    /// A few of the files whose names do not fit, which go without a game.
+    pub unfit: Vec<String>,
+    pub unfit_count: usize,
+    /// Why the pattern cannot be used, when it cannot.
+    pub problem: Option<String>,
+}
+
+/// The games a pattern reads from the names of a folder's files, added or
+/// not, given the dialog's draft of the choices: the file name counterpart of
+/// `list_subfolders`, matched the way an upload is.
+#[tauri::command]
+pub fn list_file_name_games(
+    state: tauri::State<'_, AppState>,
+    path: String,
+    include_subfolders: bool,
+    pattern: Option<String>,
+    subfolder_games: Vec<SubfolderGame>,
+) -> FileNameGames {
+    let mut probe = probe_folder(&path, include_subfolders);
+    probe.game_from_file_name = true;
+    probe.file_name_pattern = pattern.map(|p| p.trim().to_string()).filter(|p| !p.is_empty());
+    probe.subfolder_games = games::tidy_choices(subfolder_games);
+    if let Err(problem) = games::pattern_of(&probe) {
+        return FileNameGames { names: Vec::new(), unfit: Vec::new(), unfit_count: 0, problem: Some(problem) };
+    }
+
+    let types = state.types.lock().expect("types mutex").clone();
+    let files: Vec<PathBuf> = if probe.path.is_dir() {
+        crate::watcher::scan_found(&probe, &types).into_iter().map(|f| PathBuf::from(f.path)).collect()
+    } else {
+        Vec::new()
+    };
+    let library = state.options.snapshot().options;
+    let found = games::names_in(&probe, files.iter().map(PathBuf::as_path));
+    FileNameGames {
+        names: games::names_status(&probe, files.iter().map(PathBuf::as_path), library.as_ref()),
+        unfit_count: found.unfit.len(),
+        unfit: found.unfit.into_iter().take(3).collect(),
+        problem: None,
+    }
+}
+
+/// A folder that is not being watched, to ask questions of on the dialog's
+/// behalf: everything off but its path.
+fn probe_folder(path: &str, include_subfolders: bool) -> WatchedFolder {
+    WatchedFolder {
+        id: String::new(),
+        path: PathBuf::from(path),
+        enabled: true,
+        include_subfolders,
+        media: vec![MediaKind::Video, MediaKind::Image],
+        dest_folder: None,
+        game: None,
+        min_size_bytes: None,
+        max_size_bytes: None,
+        after_upload: AfterUpload::Keep,
+        auto_sort_by_game: false,
+        game_from_subfolder: false,
+        game_from_file_name: false,
+        file_name_pattern: None,
+        subfolder_games: Vec::new(),
+        title_template: None,
+        tag_ids: Vec::new(),
+        collection: None,
+        watch_mode: crate::config::WatchMode::Auto,
+    }
 }
 
 /// Whether a folder not yet added is on a network drive, for the add dialog.
@@ -560,41 +686,31 @@ pub fn preview_title(
     include_subfolders: bool,
     game_from_subfolder: Option<bool>,
     subfolder_games: Option<Vec<SubfolderGame>>,
+    game_from_file_name: Option<bool>,
+    file_name_pattern: Option<String>,
 ) -> TitlePreview {
     let folder_path = PathBuf::from(&path);
     let per_game = game_from_subfolder.unwrap_or(false);
-    let probe = WatchedFolder {
-        id: String::new(),
-        path: folder_path.clone(),
-        enabled: true,
-        include_subfolders: include_subfolders || per_game,
-        media: vec![MediaKind::Video, MediaKind::Image],
-        dest_folder: None,
-        game: None,
-        min_size_bytes: None,
-        max_size_bytes: None,
-        after_upload: AfterUpload::Keep,
-        auto_sort_by_game: false,
-        game_from_subfolder: per_game,
-        subfolder_games: games::tidy_choices(subfolder_games.unwrap_or_default()),
-        title_template: None,
-        tag_ids: Vec::new(),
-        watch_mode: crate::config::WatchMode::Auto,
-    };
+    let mut probe = probe_folder(&path, include_subfolders || per_game);
+    probe.game_from_subfolder = per_game;
+    probe.game_from_file_name = game_from_file_name.unwrap_or(false);
+    probe.file_name_pattern = file_name_pattern.filter(|p| !p.trim().is_empty());
+    probe.subfolder_games = games::tidy_choices(subfolder_games.unwrap_or_default());
     let types = state.types.lock().expect("types mutex").clone();
     let newest = if folder_path.is_dir() {
         crate::watcher::scan_found(&probe, &types).into_iter().max_by_key(|f| f.mtime)
     } else {
         None
     };
-    // In a folder per game, the newest file's game is its subfolder's, the
-    // way the upload would have it.
-    let game = if per_game {
+    // In a folder per game, or one that names files after their game, the
+    // newest file's game is the one its name points at, the way the upload
+    // would have it.
+    let game = if games::reads_names(&probe) {
         let library = state.options.snapshot().options;
         newest
             .as_ref()
-            .and_then(|f| games::subfolder_of(&folder_path, std::path::Path::new(&f.path)))
-            .and_then(|sub| games::resolve(&probe, &sub, library.as_ref()).game)
+            .and_then(|f| games::name_for(&probe, std::path::Path::new(&f.path)))
+            .and_then(|name| games::resolve(&probe, &name, library.as_ref()).game)
     } else {
         game.filter(|g| !g.trim().is_empty())
     };
@@ -668,6 +784,8 @@ pub async fn add_folder(
     }
 
     let media = if folder.media.is_empty() { vec![MediaKind::Video] } else { folder.media };
+    let by_file_name = folder.game_from_file_name && !folder.game_from_subfolder;
+    let file_name_pattern = tidy_pattern(by_file_name, folder.file_name_pattern)?;
     let record = WatchedFolder {
         id: uuid::Uuid::new_v4().to_string(),
         path: path.clone(),
@@ -681,9 +799,12 @@ pub async fn add_folder(
         after_upload: folder.after_upload,
         auto_sort_by_game: folder.auto_sort_by_game,
         game_from_subfolder: folder.game_from_subfolder,
+        game_from_file_name: by_file_name,
+        file_name_pattern,
         subfolder_games: games::tidy_choices(folder.subfolder_games),
         title_template: folder.title_template.filter(|t| !t.trim().is_empty()),
         tag_ids: folder.tag_ids,
+        collection: tidy_collection(folder.collection),
         watch_mode: folder.watch_mode,
     };
 
@@ -707,7 +828,7 @@ pub async fn add_folder(
     state.resync_watchers();
 
     let present_count = baseline_count.max(present.len() as i64);
-    summarise(&state, record, present_count)
+    summarise(&state, record, &present, present_count)
 }
 
 /// The other way round from the check above: a folder watched with its
@@ -771,11 +892,17 @@ pub struct FolderRules {
     #[serde(default)]
     pub game_from_subfolder: bool,
     #[serde(default)]
+    pub game_from_file_name: bool,
+    #[serde(default)]
+    pub file_name_pattern: Option<String>,
+    #[serde(default)]
     pub subfolder_games: Vec<SubfolderGame>,
     #[serde(default)]
     pub title_template: Option<String>,
     #[serde(default)]
     pub tag_ids: Vec<i64>,
+    #[serde(default)]
+    pub collection: Option<String>,
     #[serde(default)]
     pub watch_mode: crate::config::WatchMode,
 }
@@ -821,6 +948,8 @@ impl AppState {
 
     /// Change a folder's rules in place. See `update_folder`.
     pub fn update_folder(&self, id: &str, rules: FolderRules) -> Result<()> {
+        let by_file_name = rules.game_from_file_name && !rules.game_from_subfolder;
+        let file_name_pattern = tidy_pattern(by_file_name, rules.file_name_pattern)?;
         let mut next = self.snapshot();
         let include_subfolders = rules.include_subfolders || rules.game_from_subfolder;
         if include_subfolders {
@@ -843,10 +972,15 @@ impl AppState {
         folder.after_upload = rules.after_upload;
         folder.auto_sort_by_game = rules.auto_sort_by_game;
         folder.game_from_subfolder = rules.game_from_subfolder;
+        folder.game_from_file_name = by_file_name;
+        folder.file_name_pattern = file_name_pattern;
         folder.subfolder_games = games::tidy_choices(rules.subfolder_games);
-        let per_game = folder.game_from_subfolder;
+        let reads_names = games::reads_names(folder);
         folder.title_template = rules.title_template.filter(|t| !t.trim().is_empty());
         folder.tag_ids = rules.tag_ids;
+        let collection = tidy_collection(rules.collection);
+        let collection_changed = folder.collection != collection;
+        folder.collection = collection;
         folder.watch_mode = rules.watch_mode;
 
         // Turning on subfolders brings in everything already in them, which is
@@ -863,29 +997,54 @@ impl AppState {
         // watched.
         self.resync_watchers();
         // A choice just made may be the one some clip was waiting on.
-        if per_game {
+        if reads_names {
             self.release_unmatched(self.options.snapshot().options.as_ref());
+        }
+        // So may another collection, or none, for clips whose was gone. They
+        // are checked again as they go, so one just as gone waits again.
+        if collection_changed {
+            self.release_collection_waits(id);
         }
         Ok(())
     }
 
+    /// Put back in the queue this folder's uploads that waited because its
+    /// collection was gone.
+    fn release_collection_waits(&self, folder_id: &str) -> usize {
+        let Ok(waiting) = self.ledger.failed_for_reason(folder_id, crate::queue::COLLECTION_GONE)
+        else {
+            return 0;
+        };
+        let released = waiting
+            .into_iter()
+            .filter(|row| self.ledger.retry_now(row.id).unwrap_or(false))
+            .count();
+        if released > 0 {
+            log::info!("{released} upload(s) that waited on a collection are back in the queue");
+        }
+        released
+    }
+
     /// Put back in the queue every upload that was waiting on a game for its
-    /// subfolder and now has one: a choice made in the folder's settings, or
-    /// a game added to the library since. Only those — one still unmatched
-    /// would only fail the same way again.
+    /// subfolder, or for the name in its file name, and now has one: a choice
+    /// made in the folder's settings, or a game added to the library since.
+    /// Only those — one still unmatched would only fail the same way again.
     pub fn release_unmatched(&self, library: Option<&UploadOptions>) -> usize {
         let mut released = 0;
-        for folder in self.snapshot().folders.iter().filter(|f| f.game_from_subfolder) {
+        for folder in self.snapshot().folders.iter().filter(|f| games::reads_names(f)) {
             let Ok(waiting) = self.ledger.failed_for_reason(&folder.id, games::UNMATCHED) else {
                 continue;
             };
             for row in waiting {
-                let Some(subfolder) =
-                    games::subfolder_of(&folder.path, std::path::Path::new(&row.path))
-                else {
+                // A file that no longer has a name to go by — the folder's
+                // pattern changed, say — has nothing to wait for either.
+                let Some(name) = games::name_for(folder, std::path::Path::new(&row.path)) else {
+                    if self.ledger.retry_now(row.id).unwrap_or(false) {
+                        released += 1;
+                    }
                     continue;
                 };
-                if games::resolve(folder, &subfolder, library).settled()
+                if games::resolve(folder, &name, library).settled()
                     && self.ledger.retry_now(row.id).unwrap_or(false)
                 {
                     released += 1;
@@ -924,8 +1083,9 @@ pub fn list_folders(state: tauri::State<'_, AppState>) -> Result<Vec<FolderSumma
         .into_iter()
         .map(|folder| {
             let types = state.types.lock().expect("types mutex").clone();
-            let present_count = scan_existing(&folder, &types).len() as i64;
-            summarise(&state, folder, present_count)
+            let present = scan_existing(&folder, &types);
+            let present_count = present.len() as i64;
+            summarise(&state, folder, &present, present_count)
         })
         .collect()
 }
@@ -1523,6 +1683,9 @@ mod catch_up_tests {
             game_from_subfolder: false,
             subfolder_games: Vec::new(),
             title_template: None,
+            game_from_file_name: false,
+            file_name_pattern: None,
+            collection: None,
             tag_ids: Vec::new(),
             watch_mode: crate::config::WatchMode::Auto,
         });
@@ -1662,6 +1825,9 @@ mod catch_up_tests {
             game_from_subfolder: false,
             subfolder_games: Vec::new(),
             title_template: None,
+            game_from_file_name: false,
+            file_name_pattern: None,
+            collection: None,
             tag_ids: Vec::new(),
             watch_mode: crate::config::WatchMode::Auto,
         }
@@ -1730,6 +1896,104 @@ mod catch_up_tests {
         assert_eq!(row.reason, None);
     }
 
+    /// A pattern that does not say where the game is would read no game from
+    /// anything, so it is refused rather than saved.
+    #[test]
+    fn a_file_name_pattern_without_the_game_is_refused() {
+        let w = world(true);
+        let err = w
+            .state
+            .update_folder(
+                "f1",
+                FolderRules {
+                    game_from_file_name: true,
+                    file_name_pattern: Some("* - *".into()),
+                    ..rules()
+                },
+            )
+            .unwrap_err();
+        assert!(err.to_string().contains("{game}"), "{err}");
+        assert!(!w.state.snapshot().folders[0].game_from_file_name, "nothing should have changed");
+
+        // Kept as typed while the mode is off, so turning it on finds it.
+        w.state
+            .update_folder("f1", FolderRules { file_name_pattern: Some(" * - * ".into()), ..rules() })
+            .unwrap();
+        assert_eq!(w.state.snapshot().folders[0].file_name_pattern.as_deref(), Some("* - *"));
+    }
+
+    /// The settings offer one or the other; a request for both is a folder
+    /// per game.
+    #[test]
+    fn a_folder_per_game_does_not_also_read_file_names() {
+        let w = world(true);
+        w.state
+            .update_folder(
+                "f1",
+                FolderRules { game_from_subfolder: true, game_from_file_name: true, ..rules() },
+            )
+            .unwrap();
+        let folder = w.state.snapshot().folders[0].clone();
+        assert!(folder.game_from_subfolder);
+        assert!(!folder.game_from_file_name);
+    }
+
+    /// The same release as a subfolder's, for a name read from a file.
+    #[test]
+    fn choosing_a_game_for_a_name_in_file_names_releases_its_clips() {
+        let w = world(true);
+        recently_complete(&w);
+        w.state
+            .update_folder("f1", FolderRules { game_from_file_name: true, ..rules() })
+            .unwrap();
+        let clip = crate::watcher::canonical(&w.clips.join("Mystery Game - clip.mp4"));
+        std::fs::write(&clip, b"clip").unwrap();
+        let path = clip.to_string_lossy().to_string();
+        w.state.ledger.observe("f1", &path, 4, 0, None).unwrap();
+        let id = w.state.ledger.recent(10).unwrap().into_iter().find(|r| r.path == path).unwrap().id;
+        let folder = w.state.snapshot().folders[0].clone();
+        w.state.ledger.mark_failed(id, &games::unmatched_reason_for(&folder, "Mystery Game")).unwrap();
+
+        w.state
+            .update_folder(
+                "f1",
+                FolderRules {
+                    game_from_file_name: true,
+                    subfolder_games: vec![choice("mystery game", "VALORANT")],
+                    ..rules()
+                },
+            )
+            .unwrap();
+        assert_eq!(w.state.ledger.file(id).unwrap().unwrap().state, FileState::Queued);
+    }
+
+    /// Clips held back because the folder's collection was gone go again once
+    /// another is chosen, or none.
+    #[test]
+    fn changing_the_collection_releases_the_videos_that_waited_on_it() {
+        let w = world(true);
+        recently_complete(&w);
+        w.state
+            .update_folder("f1", FolderRules { collection: Some("c-gone".into()), ..rules() })
+            .unwrap();
+        let clip = crate::watcher::canonical(&w.clips.join("clip.mp4"));
+        std::fs::write(&clip, b"clip").unwrap();
+        let path = clip.to_string_lossy().to_string();
+        w.state.ledger.observe("f1", &path, 4, 0, None).unwrap();
+        let id = w.state.ledger.recent(10).unwrap().into_iter().find(|r| r.path == path).unwrap().id;
+        let reason = format!("{} is no longer offered by Fireshare.", crate::queue::COLLECTION_GONE);
+        w.state.ledger.mark_failed(id, &reason).unwrap();
+
+        w.state
+            .update_folder("f1", FolderRules { collection: Some("c-gone".into()), ..rules() })
+            .unwrap();
+        assert_eq!(w.state.ledger.file(id).unwrap().unwrap().state, FileState::Failed, "unchanged");
+
+        w.state.update_folder("f1", FolderRules { collection: None, ..rules() }).unwrap();
+        assert_eq!(w.state.ledger.file(id).unwrap().unwrap().state, FileState::Queued);
+        assert_eq!(w.state.snapshot().folders[0].collection, None);
+    }
+
     /// Two watches on one clip would send it twice.
     #[test]
     fn a_folder_cannot_take_in_a_subfolder_that_is_watched_on_its_own() {
@@ -1774,6 +2038,9 @@ mod catch_up_tests {
                     game_from_subfolder: false,
                     subfolder_games: Vec::new(),
                     title_template: None,
+                    game_from_file_name: false,
+                    file_name_pattern: None,
+                    collection: None,
                     tag_ids: Vec::new(),
                     watch_mode: crate::config::WatchMode::Auto,
                 },

@@ -63,12 +63,25 @@ export interface Tag {
   color: string | null
 }
 
+/** A Fireshare collection an upload can add a video to. */
+export interface Collection {
+  uuid: string
+  title: string
+  /** Who may open it. Anything but public makes an upload into it start private. */
+  access: 'public' | 'private' | 'password' | 'users' | null
+}
+
 export interface UploadOptions {
   default_folder: string | null
   folders: { video: string[]; image: string[] }
   games: Game[]
   /** Missing on a Fireshare too old to offer tags to upload tokens. */
   tags?: Tag[] | null
+  /**
+   * Missing on a Fireshare without collections (before 1.10). Empty when the
+   * token's account may not add to them, as well as when there are none.
+   */
+  collections?: Collection[] | null
   /** Which folder each game's media belongs in, as Fireshare's scanner reads it. */
   folder_rules: { video: FolderRule[]; image: FolderRule[] }
 }
@@ -136,12 +149,22 @@ export interface WatchedFolder {
   auto_sort_by_game: boolean
   /** Each clip's game comes from the subfolder it is in. Implies subfolders. */
   game_from_subfolder: boolean
+  /** Each clip's game comes from its own file name, read with `file_name_pattern`. */
+  game_from_file_name: boolean
+  /** e.g. `{game} - *`. Null: the default, which is that. */
+  file_name_pattern: string | null
+  /** Games chosen by hand, by subfolder or by the name read from file names. */
   subfolder_games: SubfolderGame[]
   /** e.g. `{game} — {date}`. Null keeps the file name as the title. */
   title_template: string | null
   tag_ids: number[]
+  /** The uuid of the collection every video from this folder is added to. */
+  collection: string | null
   watch_mode: WatchMode
 }
+
+/** What a folder reads file names with until somebody writes their own. */
+export const DEFAULT_FILE_NAME_PATTERN = '{game} - *'
 
 /** How a folder notices new files: change events, or a timed scan. */
 export type WatchMode = 'auto' | 'events' | 'scan'
@@ -232,8 +255,16 @@ export interface FolderSummary extends WatchedFolder {
   scannedEvery: number | null
   /** Whether it is on a network drive, for the dialog to explain "automatically". */
   network: boolean
-  /** Each subfolder and its game, for a folder that keeps one per game. Empty otherwise. */
+  /**
+   * Each subfolder and its game, for a folder that keeps one per game; each
+   * name read from its files and its game, for one that reads file names.
+   * Empty otherwise.
+   */
   subfolders: SubfolderStatus[]
+  /** The title of its collection, from Fireshare's latest list. */
+  collectionTitle: string | null
+  /** Its collection is missing from a list that would have it. Its videos wait. */
+  collectionGone: boolean
 }
 
 export interface FolderRules {
@@ -246,10 +277,24 @@ export interface FolderRules {
   afterUpload?: AfterUpload
   autoSortByGame?: boolean
   gameFromSubfolder?: boolean
+  gameFromFileName?: boolean
+  fileNamePattern?: string | null
   subfolderGames?: SubfolderGame[]
   titleTemplate?: string | null
   tagIds?: number[]
+  collection?: string | null
   watchMode?: WatchMode
+}
+
+/** What a file name pattern finds in a folder. */
+export interface FileNameGames {
+  /** Each name read from the folder's files, with the game it would send them as. */
+  names: SubfolderStatus[]
+  /** A few of the files whose names do not fit, which go without a game. */
+  unfit: string[]
+  unfitCount: number
+  /** Why the pattern cannot be used, when it cannot. */
+  problem: string | null
 }
 
 /** What a folder's newest file would be titled. */
@@ -292,6 +337,14 @@ export const folders = {
    */
   listSubfolders: (path: string, subfolderGames: SubfolderGame[]) =>
     invoke<SubfolderStatus[]>('list_subfolders', { path, subfolderGames }),
+  /** The games a pattern reads from a folder's file names, the way an upload would. */
+  listFileNameGames: (
+    path: string,
+    includeSubfolders: boolean,
+    pattern: string | null,
+    subfolderGames: SubfolderGame[],
+  ) =>
+    invoke<FileNameGames>('list_file_name_games', { path, includeSubfolders, pattern, subfolderGames }),
   previewTitle: (
     template: string,
     path: string,
@@ -299,6 +352,8 @@ export const folders = {
     includeSubfolders: boolean,
     gameFromSubfolder: boolean,
     subfolderGames: SubfolderGame[],
+    gameFromFileName: boolean,
+    fileNamePattern: string | null,
   ) =>
     invoke<TitlePreview>('preview_title', {
       template,
@@ -307,6 +362,8 @@ export const folders = {
       includeSubfolders,
       gameFromSubfolder,
       subfolderGames,
+      gameFromFileName,
+      fileNamePattern,
     }),
   uploadExisting: (folderId: string, paths: string[]) =>
     invoke<number>('upload_existing', { folderId, paths }),

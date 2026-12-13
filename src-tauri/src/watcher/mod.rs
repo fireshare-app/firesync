@@ -547,6 +547,9 @@ mod tests {
             game_from_subfolder: false,
             subfolder_games: Vec::new(),
             title_template: None,
+            game_from_file_name: false,
+            file_name_pattern: None,
+            collection: None,
             tag_ids: Vec::new(),
             watch_mode: crate::config::WatchMode::Auto,
         };
@@ -703,6 +706,9 @@ mod tests {
             game_from_subfolder: false,
             subfolder_games: Vec::new(),
             title_template: None,
+            game_from_file_name: false,
+            file_name_pattern: None,
+            collection: None,
             tag_ids: Vec::new(),
             watch_mode: crate::config::WatchMode::Auto,
         };

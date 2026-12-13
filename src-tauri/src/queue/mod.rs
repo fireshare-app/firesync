@@ -378,14 +378,15 @@ enum Picked {
     /// Not settled yet for a reason another try could fix: the library could
     /// not be asked which games it has.
     Wait(String),
-    /// Not settled, and no try will change that: the subfolder names no game
-    /// the library has, and nobody has chosen one for it.
+    /// Not settled, and no try will change that: the name the game is read
+    /// from names no game the library has, and nobody has chosen one for it.
     Unmatched(String),
 }
 
 /// The game for this file: the folder's, or — in a folder that keeps one
-/// subfolder per game — its subfolder's, decided afresh for every upload so a
-/// choice made since it was queued applies.
+/// subfolder per game, or names each file after its game — the one that name
+/// points at, decided afresh for every upload so a choice made since it was
+/// queued applies.
 ///
 /// A choice made by hand needs nothing from the server. Matching by name needs
 /// the library's list, which is asked for the way the folder rules are: a copy
@@ -398,14 +399,15 @@ async fn pick_game(
     base_url: &str,
     token: &str,
 ) -> Picked {
-    if !folder.game_from_subfolder {
+    if !games::reads_names(folder) {
         return Picked::Game(folder.game.clone());
     }
-    // In the root itself, where no subfolder says what it is.
-    let Some(subfolder) = games::subfolder_of(&folder.path, path) else {
+    // In the root itself, where no subfolder says what it is, or named unlike
+    // the folder's pattern.
+    let Some(name) = games::name_for(folder, path) else {
         return Picked::Game(None);
     };
-    let by_choice = games::resolve(folder, &subfolder, None);
+    let by_choice = games::resolve(folder, &name, None);
     if by_choice.settled() {
         return Picked::Game(by_choice.game);
     }
@@ -413,15 +415,60 @@ async fn pick_game(
         Ok(library) => library,
         Err(e) => {
             return Picked::Wait(format!(
-                "Could not ask Fireshare which games it has, to find the one for the folder \
-                 \"{subfolder}\". {e}"
+                "Could not ask Fireshare which games it has, to find the one for {}. {e}",
+                games::describe(folder, &name)
             ))
         }
     };
-    let resolved = games::resolve(folder, &subfolder, Some(&library));
+    let resolved = games::resolve(folder, &name, Some(&library));
     match resolved.how {
-        How::Unmatched => Picked::Unmatched(games::unmatched_reason(&subfolder)),
+        How::Unmatched => Picked::Unmatched(games::unmatched_reason_for(folder, &name)),
         _ => Picked::Game(resolved.game),
+    }
+}
+
+/// Why an upload is waiting: the collection its folder adds to is no longer
+/// offered. A prefix, so the rows it marks can be found again once the
+/// folder's collection is changed.
+pub const COLLECTION_GONE: &str = "The collection this folder adds its videos to";
+
+fn collection_gone_reason() -> String {
+    format!(
+        "{COLLECTION_GONE} is no longer offered by Fireshare: it was deleted, or this account can \
+         no longer manage collections. Choose another in the folder's settings, or none."
+    )
+}
+
+/// The collection to add this file to, or why it cannot go yet.
+///
+/// Only a video, since collections hold nothing else. Checked against a copy
+/// of Fireshare's list no older than the rules would be, because a collection
+/// that is not public is what keeps its videos private: one deleted since it
+/// was chosen must hold the clip back for somebody to decide, not let it go
+/// up public without it. With no list to check against, it is sent and the
+/// server checks it, refusing it in words if it is gone.
+async fn collection_to_send(
+    folder: &crate::config::WatchedFolder,
+    is_video: bool,
+    options: &OptionsCache,
+    base_url: &str,
+    token: &str,
+) -> std::result::Result<Option<String>, String> {
+    let Some(uuid) = folder.collection.as_deref().filter(|u| !u.trim().is_empty()) else {
+        return Ok(None);
+    };
+    if !is_video {
+        return Ok(None);
+    }
+    let Ok(library) = options.fresh(base_url, token, RULES_MAX_AGE).await else {
+        return Ok(Some(uuid.to_string()));
+    };
+    // A Fireshare too old to list collections could not have offered this one
+    // either; whatever it makes of the field is its own business.
+    if library.collections.is_none() || library.collection(uuid).is_some() {
+        Ok(Some(uuid.to_string()))
+    } else {
+        Err(collection_gone_reason())
     }
 }
 
@@ -445,21 +492,7 @@ fn destination_for(
 ) -> UploadMeta {
     if folder.auto_sort_by_game {
         if let Some(game) = game.filter(|g| !g.trim().is_empty()) {
-            let is_image = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| {
-                    let e = e.to_ascii_lowercase();
-                    crate::queue::rules::SupportedTypes::default()
-                        .image
-                        .iter()
-                        .any(|t| *t == e)
-                })
-                .unwrap_or(false)
-                || (folder.media.contains(&MediaKind::Image)
-                    && !folder.media.contains(&MediaKind::Video));
-
-            if let Some(sorted) = rules.folder_for(game, is_image) {
+            if let Some(sorted) = rules.folder_for(game, is_image(folder, path)) {
                 return UploadMeta { folder: Some(sorted), game: None, ..UploadMeta::default() };
             }
         }
@@ -470,6 +503,19 @@ fn destination_for(
         game: game.map(str::to_string),
         ..UploadMeta::default()
     }
+}
+
+/// Whether a file goes to Fireshare's images rather than its videos: by its
+/// extension, or because its folder sends nothing else.
+fn is_image(folder: &crate::config::WatchedFolder, path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .map(|e| {
+            let e = e.to_ascii_lowercase();
+            crate::queue::rules::SupportedTypes::default().image.iter().any(|t| *t == e)
+        })
+        .unwrap_or(false)
+        || (folder.media.contains(&MediaKind::Image) && !folder.media.contains(&MediaKind::Video))
 }
 
 /// What sending a file came to. `Restart` is the chunked path's own case: the
@@ -676,6 +722,24 @@ async fn run_one<F>(
     } else {
         FolderRules::default()
     };
+    // Anything not known to be an image: a video left out of its collection
+    // would go up public where the collection would have kept it private.
+    let is_video = !is_image(&folder, &path)
+        && types.lock().expect("types mutex").viewer_for(&path)
+            != Some(crate::api::identity::Viewer::Image);
+    let collection = match collection_to_send(&folder, is_video, &options, base_url, token).await {
+        Ok(collection) => collection,
+        // Marked as needing attention, like a game that matches nothing:
+        // trying again finds the same list, and choosing another collection
+        // in the folder's settings puts it back itself.
+        Err(reason) => {
+            log::warn!("#{} waiting: {reason}", claim.id);
+            let _ = ledger.mark_failed(claim.id, &reason);
+            emit(&on_event, &claim, "failed", Some(&reason), None);
+            return;
+        }
+    };
+
     let mut meta = destination_for(&folder, game.as_deref(), &rules, &path);
     meta.title = crate::titles::for_file(
         folder.title_template.as_deref(),
@@ -684,6 +748,7 @@ async fn run_one<F>(
         &path,
     );
     meta.tag_ids = tags_to_send(&folder, &options, base_url, token).await;
+    meta.collection = collection;
     let after_upload = folder.after_upload;
 
     let file_size = tokio::fs::metadata(&path).await.map(|m| m.len()).unwrap_or(0);
@@ -1244,6 +1309,9 @@ pub(crate) mod tests {
             game_from_subfolder: false,
             subfolder_games: Vec::new(),
             title_template: None,
+            game_from_file_name: false,
+            file_name_pattern: None,
+            collection: None,
             tag_ids: Vec::new(),
             watch_mode: crate::config::WatchMode::Auto,
         };
@@ -2158,6 +2226,9 @@ mod routing_tests {
             game_from_subfolder: false,
             subfolder_games: Vec::new(),
             title_template: None,
+            game_from_file_name: false,
+            file_name_pattern: None,
+            collection: None,
             tag_ids: Vec::new(),
             watch_mode: crate::config::WatchMode::Auto,
         }
@@ -2362,6 +2433,97 @@ mod sorting_tests {
         let _ = std::fs::remove_dir_all(&f.dir);
     }
 
+    const COLLECTIONS: &str =
+        r#"{"collections":[{"uuid":"c-ranked","title":"Ranked run","access":"private"}]}"#;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_video_is_sent_with_its_folder_s_collection() {
+        let f = fixture();
+        f.settings.lock().unwrap().folders[0].collection = Some("c-ranked".into());
+        let (url, server) = serve_sequence(vec![
+            (200, COLLECTIONS),
+            (201, r#"{"status":"accepted","filename":"clip.mp4","folder":"clips","collection":"c-ranked"}"#),
+        ]);
+
+        run_against(&f, &url, Arc::new(QueueControl::new())).await;
+
+        let bodies = server.join().unwrap();
+        assert_eq!(bodies.len(), 2, "the list once, then the upload");
+        assert_eq!(field(&bodies[1], "collection"), Some("c-ranked"));
+        assert_eq!(state_of(&f), FileState::Done);
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    /// A collection that is not public is what keeps its videos private. One
+    /// deleted since it was chosen holds the clip back, rather than letting it
+    /// go up public without it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_collection_gone_from_fireshare_holds_the_video_back() {
+        let f = fixture();
+        f.settings.lock().unwrap().folders[0].collection = Some("c-deleted".into());
+        let (url, server) = serve_sequence(vec![(200, COLLECTIONS)]);
+
+        run_against(&f, &url, Arc::new(QueueControl::new())).await;
+
+        assert_eq!(server.join().unwrap().len(), 1, "only the list was asked; nothing was sent");
+        let row = f.ledger.file(f.claim.id).unwrap().unwrap();
+        assert_eq!(row.state, FileState::Failed);
+        assert!(row.reason.unwrap_or_default().starts_with(COLLECTION_GONE));
+        assert_eq!(row.attempts, 0, "nothing was tried, so nothing is charged");
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    /// Collections hold videos only, and Fireshare refuses an image that names
+    /// one, so an image from the same folder goes without it.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_image_is_never_sent_with_a_collection() {
+        let f = fixture();
+        let shot = f.dir.join("shot.png");
+        std::fs::write(&shot, vec![0u8; 512]).unwrap();
+        {
+            let mut settings = f.settings.lock().unwrap();
+            settings.folders[0].collection = Some("c-ranked".into());
+            settings.folders[0].media = vec![MediaKind::Video, MediaKind::Image];
+        }
+        f.ledger.observe("f1", shot.to_str().unwrap(), 512, 0, None).unwrap();
+        let claim = f.ledger.claim(1, &[]).unwrap().pop().expect("the image");
+        let f = tests::Fixture { claim, ..f };
+        let (url, server) = serve_sequence(vec![(
+            201,
+            r#"{"status":"accepted","media_type":"image","filename":"shot.png","folder":"clips"}"#,
+        )]);
+
+        run_against(&f, &url, Arc::new(QueueControl::new())).await;
+
+        let bodies = server.join().unwrap();
+        assert_eq!(bodies.len(), 1, "no list needed for an image");
+        assert_eq!(field(&bodies[0], "collection"), None);
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    /// Fireshare's own words for a refusal reach the person, and the file is
+    /// not retried: the collection will not come back by itself.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_collection_the_server_refuses_fails_in_its_words() {
+        let f = fixture();
+        f.settings.lock().unwrap().folders[0].collection = Some("c-ranked".into());
+        let (url, server) = serve_sequence(vec![
+            (200, COLLECTIONS),
+            (403, "This token's account cannot add videos to collections."),
+        ]);
+
+        run_against(&f, &url, Arc::new(QueueControl::new())).await;
+
+        server.join().unwrap();
+        let row = f.ledger.file(f.claim.id).unwrap().unwrap();
+        assert_eq!(row.state, FileState::Failed);
+        assert_eq!(
+            row.reason.as_deref(),
+            Some("This token's account cannot add videos to collections.")
+        );
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
     /// A folder that is not sorted by game never needed the rules, so an
     /// unreachable options route must not hold it up.
     #[tokio::test(flavor = "multi_thread")]
@@ -2404,6 +2566,9 @@ mod sorting_tests {
             game_from_subfolder: true,
             subfolder_games: choices,
             title_template: None,
+            game_from_file_name: false,
+            file_name_pattern: None,
+            collection: None,
             tag_ids: Vec::new(),
             watch_mode: crate::config::WatchMode::Auto,
         };
@@ -2501,6 +2666,76 @@ mod sorting_tests {
         assert_eq!(state_of(&f), FileState::Queued);
         let reason = f.ledger.file(f.claim.id).unwrap().unwrap().reason.unwrap_or_default();
         assert!(reason.contains("which games it has"), "unexpected reason: {reason}");
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    /// A clip in a folder that names each file after its game, `file_name`,
+    /// read with the default pattern.
+    fn fixture_by_file_name(file_name: &str) -> tests::Fixture {
+        let f = fixture_per_game("unused", vec![]);
+        let clip = f.dir.join(file_name);
+        std::fs::write(&clip, vec![0u8; 4096]).unwrap();
+        {
+            let mut settings = f.settings.lock().unwrap();
+            let folder = &mut settings.folders[0];
+            folder.game_from_subfolder = false;
+            folder.game_from_file_name = true;
+            folder.include_subfolders = false;
+        }
+        f.ledger.observe("f1", clip.to_str().unwrap(), 4096, 0, None).unwrap();
+        let claim = f.ledger.claim(1, &[]).unwrap().pop().expect("the named clip");
+        tests::Fixture { claim, ..f }
+    }
+
+    /// The report that asked for this: everything before " - " is the game,
+    /// and the clip is filed where that game lives.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_clip_is_filed_by_the_game_its_name_starts_with() {
+        let f = fixture_by_file_name("Valorant - ace on ascent.mp4");
+        let (url, server) = serve_sequence(vec![
+            (200, LIBRARY),
+            (201, r#"{"status":"accepted","media_type":"video","filename":"clip.mp4","folder":"valorant"}"#),
+        ]);
+
+        run_against(&f, &url, Arc::new(QueueControl::new())).await;
+
+        let bodies = server.join().unwrap();
+        assert_eq!(field(&bodies[1], "folder"), Some("valorant"));
+        assert_eq!(state_of(&f), FileState::Done);
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_name_from_a_file_that_matches_no_game_holds_its_clip() {
+        let f = fixture_by_file_name("Mystery Game - what.mp4");
+        let (url, server) = serve_sequence(vec![(200, LIBRARY)]);
+
+        run_against(&f, &url, Arc::new(QueueControl::new())).await;
+
+        assert_eq!(server.join().unwrap().len(), 1, "only the library was asked");
+        let reason = f.ledger.file(f.claim.id).unwrap().unwrap().reason.unwrap_or_default();
+        assert!(reason.starts_with(games::UNMATCHED), "unexpected reason: {reason}");
+        assert!(reason.contains("\"Mystery Game\", from the file's name"), "{reason}");
+        let _ = std::fs::remove_dir_all(&f.dir);
+    }
+
+    /// A name the pattern cannot read has no game, as a clip in the root of a
+    /// folder per game has none: it goes, plainly, to the explicit folder.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_clip_named_unlike_the_pattern_goes_without_a_game() {
+        let f = fixture_by_file_name("Replay 2026-10-21 20-15-33.mp4");
+        let (url, server) = serve_sequence(vec![(
+            201,
+            r#"{"status":"accepted","media_type":"video","filename":"clip.mp4","folder":"clips"}"#,
+        )]);
+
+        run_against(&f, &url, Arc::new(QueueControl::new())).await;
+
+        let bodies = server.join().unwrap();
+        assert_eq!(bodies.len(), 1, "the library was not asked");
+        assert_eq!(field(&bodies[0], "folder"), Some("clips"));
+        assert_eq!(field(&bodies[0], "game"), None);
+        assert_eq!(state_of(&f), FileState::Done);
         let _ = std::fs::remove_dir_all(&f.dir);
     }
 }
@@ -2666,6 +2901,9 @@ mod slot_tests {
             game_from_subfolder: false,
             subfolder_games: Vec::new(),
             title_template: None,
+            game_from_file_name: false,
+            file_name_pattern: None,
+            collection: None,
             tag_ids: Vec::new(),
             watch_mode: crate::config::WatchMode::Auto,
         };
@@ -2725,6 +2963,9 @@ mod slot_tests {
             game_from_subfolder: false,
             subfolder_games: Vec::new(),
             title_template: None,
+            game_from_file_name: false,
+            file_name_pattern: None,
+            collection: None,
             tag_ids: Vec::new(),
             watch_mode: crate::config::WatchMode::Auto,
         };

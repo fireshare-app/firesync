@@ -53,14 +53,24 @@ Open Firesync, paste your Fireshare address and the token, then hit **Add folder
 your recorder saves. That is the whole setup.
 
 Each folder gets its own rules — which Fireshare folder things land in, which game they are tagged
-with, what they are titled, which tags they get, a minimum and maximum size, and whether it takes
-videos, images or both. Tags need a Fireshare recent enough to offer them to upload tokens.
+with, what they are titled, which tags they get, which collection its videos join, a minimum and
+maximum size, and whether it takes videos, images or both. Tags need a Fireshare recent enough to
+offer them to upload tokens, and collections need Fireshare 1.10 and an account allowed to manage
+them. Videos added to a collection that isn't public start private, so they stay out of your public
+feeds.
 
 If your recorder keeps a subfolder for each game — Segra and ShadowPlay both do — watch the folder
 above them and turn on **Each subfolder is a game**. Every clip is tagged with the game named like
 its subfolder, matched against your library, and a game you play for the first time needs nothing
 added in Firesync. For a subfolder spelled differently from the game in Fireshare, pick the game
 yourself in the folder's settings; until you do, its clips wait rather than being filed wrong.
+
+If your recorder keeps every game's clips in one folder and puts the game in the file name instead,
+turn on **Each file's name says its game** and say where in the name it is. `{game} - *` reads
+`VALORANT - ace.mp4` as VALORANT, and `{game} ####-##-## *` reads
+`Minecraft 2026-10-21 20-15-33.mp4` as Minecraft: `*` stands for anything and `#` for one digit. The
+name is matched against your library the way a subfolder's is, and a file named some other way goes
+up without a game.
 
 ![The folder settings, showing the game, a title template with its preview, and tags](docs/screenshots/folder-rules.png)
 

@@ -3,6 +3,7 @@ mod commands;
 mod config;
 mod diagnostics;
 mod error;
+mod file_names;
 mod games;
 mod ledger;
 mod logging;
@@ -218,6 +219,7 @@ pub fn run() {
             commands::recent_links,
             commands::detect_network,
             commands::list_subfolders,
+            commands::list_file_name_games,
             commands::preview_title,
             commands::retry_file,
             commands::skip_file,
