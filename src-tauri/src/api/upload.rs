@@ -83,6 +83,30 @@ pub struct UploadMeta {
     pub title: Option<String>,
     /// Sent as one comma-separated field, the same on every chunk.
     pub tag_ids: Vec<i64>,
+    /// The uuid of the collection to add the video to. Never set for an
+    /// image: Fireshare refuses one, since collections hold videos only.
+    pub collection: Option<String>,
+}
+
+/// The fields every request for a file carries, whole or in chunks.
+fn with_meta(mut form: reqwest::multipart::Form, meta: &UploadMeta) -> reqwest::multipart::Form {
+    if let Some(folder) = meta.folder.as_deref().filter(|s| !s.is_empty()) {
+        form = form.text("folder", folder.to_string());
+    }
+    if let Some(game) = meta.game.as_deref().filter(|s| !s.is_empty()) {
+        form = form.text("game", game.to_string());
+    }
+    if let Some(title) = meta.title.as_deref().filter(|s| !s.is_empty()) {
+        form = form.text("title", title.to_string());
+    }
+    if !meta.tag_ids.is_empty() {
+        let ids: Vec<String> = meta.tag_ids.iter().map(i64::to_string).collect();
+        form = form.text("tag_ids", ids.join(","));
+    }
+    if let Some(collection) = meta.collection.as_deref().filter(|s| !s.is_empty()) {
+        form = form.text("collection", collection.to_string());
+    }
+    form
 }
 
 #[derive(Deserialize)]
@@ -132,20 +156,7 @@ pub async fn upload_single(
         .mime_str("application/octet-stream")
         .map_err(|e| UploadError::Permanent(format!("Could not build the upload: {e}")))?;
 
-    let mut form = reqwest::multipart::Form::new().part("file", part);
-    if let Some(folder) = meta.folder.as_deref().filter(|s| !s.is_empty()) {
-        form = form.text("folder", folder.to_string());
-    }
-    if let Some(game) = meta.game.as_deref().filter(|s| !s.is_empty()) {
-        form = form.text("game", game.to_string());
-    }
-    if let Some(title) = meta.title.as_deref().filter(|s| !s.is_empty()) {
-        form = form.text("title", title.to_string());
-    }
-    if !meta.tag_ids.is_empty() {
-        let ids: Vec<String> = meta.tag_ids.iter().map(i64::to_string).collect();
-        form = form.text("tag_ids", ids.join(","));
-    }
+    let form = with_meta(reqwest::multipart::Form::new().part("file", part), meta);
 
     let client = reqwest::Client::builder()
         .timeout(UPLOAD_TIMEOUT)
@@ -222,6 +233,17 @@ pub async fn classify_response(
             Err(UploadError::Permanent(friendly_400(&detail)))
         }
 
+        // Fireshare says why in a sentence: a collection that no longer
+        // exists, or an account that may not add to collections. Both stay
+        // true until somebody changes the folder or the account.
+        403 | 404 => {
+            let detail = response.text().await.unwrap_or_default();
+            Err(UploadError::Permanent(
+                plain_sentence(&detail)
+                    .unwrap_or_else(|| format!("The server answered {}.", status.as_u16())),
+            ))
+        }
+
         413 => Err(UploadError::TooLarge(
             "The server would not take the file in one request.".into(),
         )),
@@ -267,6 +289,13 @@ pub async fn classify_response(
 fn mentions_images_disabled(body: &str) -> bool {
     let body = body.to_ascii_lowercase();
     body.contains("image_directory") || body.contains("images_disabled")
+}
+
+/// A refusal's body, when it is a sentence meant for a person: short, and not
+/// the HTML page a proxy in front of Fireshare answers with.
+fn plain_sentence(body: &str) -> Option<String> {
+    let body = body.trim();
+    (!body.is_empty() && body.len() <= 300 && !body.contains('<')).then(|| body.to_string())
 }
 
 /// A 400 body is either JSON with an `unknown_game` error or a plain sentence.
@@ -318,6 +347,16 @@ mod tests {
     #[test]
     fn an_empty_400_still_says_something() {
         assert_eq!(friendly_400("   "), "The server rejected the file.");
+    }
+
+    #[test]
+    fn a_refusal_in_a_sentence_is_passed_on_and_a_proxy_s_page_is_not() {
+        assert_eq!(
+            plain_sentence("That collection does not exist.").as_deref(),
+            Some("That collection does not exist.")
+        );
+        assert_eq!(plain_sentence("<html><body>404 Not Found</body></html>"), None);
+        assert_eq!(plain_sentence("  "), None);
     }
 }
 
@@ -422,27 +461,16 @@ pub async fn upload_chunk(
         .unwrap_or("upload")
         .to_string();
 
-    let mut form = reqwest::multipart::Form::new()
-        .part("blob", part)
-        .text("chunkPart", index.to_string())
-        .text("totalChunks", total.to_string())
-        .text("checkSum", check_sum.to_string())
-        .text("fileName", filename)
-        .text("fileSize", file_size.to_string());
-
-    if let Some(folder) = meta.folder.as_deref().filter(|s| !s.is_empty()) {
-        form = form.text("folder", folder.to_string());
-    }
-    if let Some(game) = meta.game.as_deref().filter(|s| !s.is_empty()) {
-        form = form.text("game", game.to_string());
-    }
-    if let Some(title) = meta.title.as_deref().filter(|s| !s.is_empty()) {
-        form = form.text("title", title.to_string());
-    }
-    if !meta.tag_ids.is_empty() {
-        let ids: Vec<String> = meta.tag_ids.iter().map(i64::to_string).collect();
-        form = form.text("tag_ids", ids.join(","));
-    }
+    let form = with_meta(
+        reqwest::multipart::Form::new()
+            .part("blob", part)
+            .text("chunkPart", index.to_string())
+            .text("totalChunks", total.to_string())
+            .text("checkSum", check_sum.to_string())
+            .text("fileName", filename)
+            .text("fileSize", file_size.to_string()),
+        meta,
+    );
 
     let client = reqwest::Client::builder()
         .timeout(UPLOAD_TIMEOUT)

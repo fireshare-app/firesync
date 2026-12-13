@@ -217,8 +217,18 @@ fn folder_line(folder: &WatchedFolder) -> String {
     );
     if folder.game_from_subfolder {
         parts.push(format!("game from subfolder ({} chosen)", folder.subfolder_games.len()));
+    } else if folder.game_from_file_name {
+        parts.push(format!(
+            "game from file name, {} ({} chosen)",
+            folder.file_name_pattern.as_deref().unwrap_or(crate::file_names::DEFAULT),
+            folder.subfolder_games.len()
+        ));
     } else if let Some(game) = &folder.game {
         parts.push(format!("game {game}"));
+    }
+    // Never the uuid: for a collection kept to its link, that is the link.
+    if folder.collection.is_some() {
+        parts.push("adds videos to a collection".into());
     }
     if folder.auto_sort_by_game {
         parts.push("auto-sort".into());
@@ -409,6 +419,9 @@ mod tests {
             game_from_subfolder: false,
             subfolder_games: Vec::new(),
             title_template: None,
+            game_from_file_name: false,
+            file_name_pattern: None,
+            collection: None,
             tag_ids: Vec::new(),
             watch_mode: crate::config::WatchMode::Auto,
         };

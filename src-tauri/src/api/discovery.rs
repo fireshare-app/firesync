@@ -36,6 +36,31 @@ pub struct UploadOptions {
     /// cannot offer them rather than that there are none.
     #[serde(default)]
     pub tags: Option<Vec<Tag>>,
+    /// The collections an upload may add a video to. None from a Fireshare
+    /// that predates collections (before 1.10). Empty when the token's account
+    /// may not add to them, as well as when there are none: Fireshare lists
+    /// them only to an account allowed to manage collections.
+    #[serde(default)]
+    pub collections: Option<Vec<Collection>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Collection {
+    /// Its id everywhere, links included. What an upload names it by.
+    pub uuid: String,
+    pub title: String,
+    /// Who may open it: `public`, `private`, `password` or `users`. Anything
+    /// but public makes an upload into it start private, so it stays out of
+    /// the public feeds the collection is kept from.
+    #[serde(default)]
+    pub access: Option<String>,
+}
+
+impl UploadOptions {
+    /// The collection with this uuid, when Fireshare offers it.
+    pub fn collection(&self, uuid: &str) -> Option<&Collection> {
+        self.collections.as_ref()?.iter().find(|c| c.uuid == uuid)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

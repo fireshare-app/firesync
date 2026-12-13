@@ -47,9 +47,10 @@ function countOf(folder: FolderSummary, state: string) {
 
 /** The game chip for a folder that keeps one subfolder per game. */
 function gamesChip(folder: FolderSummary) {
+  const from = folder.game_from_subfolder ? 'subfolders' : 'file names'
   const named = folder.subfolders.filter((s) => s.game).length
-  if (named === 0) return 'Games from subfolders'
-  return `${named} game${named === 1 ? '' : 's'} from subfolders`
+  if (named === 0) return `Games from ${from}`
+  return `${named} game${named === 1 ? '' : 's'} from ${from}`
 }
 
 /** "A", "A and B", "A, B and C", "A, B, C and 2 more". */
@@ -245,10 +246,15 @@ export function Folders({ onChanged }: Props) {
 
               <div className="chips chips--tight">
                 {folder.dest_folder && <span className="tag mono">{folder.dest_folder}</span>}
-                {folder.game_from_subfolder ? (
+                {folder.game_from_subfolder || folder.game_from_file_name ? (
                   <span className="tag tag--game">{gamesChip(folder)}</span>
                 ) : (
                   folder.game && <span className="tag tag--game">{folder.game}</span>
+                )}
+                {folder.collection && (
+                  <span className="tag" title="Every video from this folder is added to this collection">
+                    {folder.collectionTitle ?? 'A collection'}
+                  </span>
                 )}
                 <span className="tag">
                   {folder.media.includes('image') && folder.media.includes('video')
@@ -319,6 +325,20 @@ export function Folders({ onChanged }: Props) {
                   <span>
                     No game in your library is named like {listed(unmatched.map((s) => s.name))}.
                     Clips from {unmatched.length === 1 ? 'it' : 'them'} wait until you choose one.
+                  </span>
+                  <span className="spacer" />
+                  <button type="button" className="linkbtn" onClick={() => setEditing(folder)}>
+                    Choose
+                  </button>
+                </div>
+              )}
+
+              {!away && folder.collectionGone && (
+                <div className="fcard__warn">
+                  <WarningTriangleIcon />
+                  <span>
+                    Fireshare no longer offers the collection this folder adds its videos to. They
+                    wait until you choose another, or none.
                   </span>
                   <span className="spacer" />
                   <button type="button" className="linkbtn" onClick={() => setEditing(folder)}>

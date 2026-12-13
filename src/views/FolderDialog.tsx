@@ -4,8 +4,10 @@ import { Select } from '../components/Select'
 import { TagPicker } from '../components/TagPicker'
 import {
   asAppError,
+  DEFAULT_FILE_NAME_PATTERN,
   folders as foldersApi,
   type AfterUpload,
+  type FileNameGames,
   type FolderSummary,
   type MediaKind,
   type SubfolderGame,
@@ -76,8 +78,19 @@ export function FolderDialog({ folder, onClose, onSaved }: Props) {
   const [path, setPath] = useState(folder?.path ?? '')
   const [subfolders, setSubfolders] = useState(folder?.include_subfolders ?? false)
   const [perGame, setPerGame] = useState(folder?.game_from_subfolder ?? false)
+  const [perName, setPerName] = useState(
+    Boolean(folder?.game_from_file_name) && !folder?.game_from_subfolder,
+  )
+  const [pattern, setPattern] = useState(folder?.file_name_pattern ?? DEFAULT_FILE_NAME_PATTERN)
   const [choices, setChoices] = useState<SubfolderGame[]>(folder?.subfolder_games ?? [])
-  const [gameFolders, setGameFolders] = useState<SubfolderStatus[]>(folder?.subfolders ?? [])
+  const [gameFolders, setGameFolders] = useState<SubfolderStatus[]>(
+    folder?.game_from_subfolder ? folder.subfolders : [],
+  )
+  const [found, setFound] = useState<FileNameGames | null>(
+    folder?.game_from_file_name && !folder.game_from_subfolder
+      ? { names: folder.subfolders, unfit: [], unfitCount: 0, problem: null }
+      : null,
+  )
   const [video, setVideo] = useState(folder ? folder.media.includes('video') : true)
   const [images, setImages] = useState(folder?.media.includes('image') ?? false)
   const [dest, setDest] = useState(folder?.dest_folder ?? options?.default_folder ?? '')
@@ -90,6 +103,7 @@ export function FolderDialog({ folder, onClose, onSaved }: Props) {
   const [template, setTemplate] = useState(folder?.title_template ?? '')
   const [preview, setPreview] = useState<TitlePreview | null>(null)
   const [tagIds, setTagIds] = useState<number[]>(folder?.tag_ids ?? [])
+  const [collection, setCollection] = useState(folder?.collection ?? '')
   const [watchMode, setWatchMode] = useState<WatchMode>(folder?.watch_mode ?? 'auto')
   const [network, setNetwork] = useState(folder?.network ?? false)
   const titleRef = useRef<HTMLInputElement>(null)
@@ -113,12 +127,21 @@ export function FolderDialog({ folder, onClose, onSaved }: Props) {
     }
     const t = setTimeout(() => {
       foldersApi
-        .previewTitle(template, path, game.trim() || null, subfolders, perGame, choices)
+        .previewTitle(
+          template,
+          path,
+          game.trim() || null,
+          subfolders,
+          perGame,
+          choices,
+          perName,
+          pattern.trim() || null,
+        )
         .then(setPreview)
         .catch(() => setPreview(null))
     }, 250)
     return () => clearTimeout(t)
-  }, [template, path, game, subfolders, perGame, choices])
+  }, [template, path, game, subfolders, perGame, choices, perName, pattern])
 
   // What each subfolder would send its clips as, from the core, which does
   // the same matching for uploads — so what this shows is what saving means.
@@ -142,6 +165,36 @@ export function FolderDialog({ folder, onClose, onSaved }: Props) {
     }
   }, [perGame, path, choices, fetchedAt])
 
+  // The same, for names read from the files' own names: what the pattern
+  // finds in the folder, and what each name would send its clips as.
+  useEffect(() => {
+    if (!perName || !path.trim()) {
+      setFound(null)
+      return
+    }
+    let live = true
+    const t = setTimeout(() => {
+      foldersApi
+        .listFileNameGames(path.trim(), subfolders, pattern.trim() || null, choices)
+        .then((list) => live && setFound(list))
+        .catch(() => live && setFound(null))
+    }, 250)
+    return () => {
+      live = false
+      clearTimeout(t)
+    }
+  }, [perName, path, subfolders, pattern, choices, fetchedAt])
+
+  /** One way of reading names at a time: a subfolder's, or a file's. */
+  function readNamesFrom(from: 'subfolder' | 'file', on: boolean) {
+    setPerGame(from === 'subfolder' && on)
+    setPerName(from === 'file' && on)
+  }
+
+  // The rows of the games-by-name list, whichever kind of name it is.
+  const byName = perGame || perName
+  const nameRows = perGame ? gameFolders : (found?.names ?? [])
+  const patternProblem = perName ? (found?.problem ?? null) : null
   /** Record what a subfolder's row was set to. "Match by name" is no record. */
   function choose(subfolder: string, value: string) {
     setChoices((prev) => {
@@ -212,7 +265,20 @@ export function FolderDialog({ folder, onClose, onSaved }: Props) {
   // A game renamed or deleted in Fireshare. Only said on a list this dialog
   // can trust — just fetched, not mid-check and not a failed refresh — because
   // a stale list would miss a game added since and warn about nothing.
-  const gameGone = !perGame && Boolean(game) && !inLibrary(game)
+  const gameGone = !byName && Boolean(game) && !inLibrary(game)
+
+  // Collections hold videos only, and Fireshare lists them only to an account
+  // that may add to them. A collection chosen here and missing from a list
+  // this dialog can trust has been deleted, or the account lost the right.
+  const collections = options?.collections
+  const chosenCollection = collections?.find((c) => c.uuid === collection)
+  const collectionGone =
+    Boolean(collection) &&
+    Boolean(collections) &&
+    !chosenCollection &&
+    !fresh.checking &&
+    !fresh.error
+  const startsPrivate = Boolean(chosenCollection?.access && chosenCollection.access !== 'public')
 
   async function browse() {
     setError(null)
@@ -243,10 +309,14 @@ export function FolderDialog({ folder, onClose, onSaved }: Props) {
       afterUpload: after,
       autoSortByGame: autoSort,
       gameFromSubfolder: perGame,
+      gameFromFileName: perName,
+      fileNamePattern:
+        pattern.trim() && pattern.trim() !== DEFAULT_FILE_NAME_PATTERN ? pattern.trim() : null,
       // Kept even when the mode is off, so turning it back on finds them.
       subfolderGames: choices,
       titleTemplate: template.trim() || null,
       tagIds,
+      collection: collection || null,
       watchMode,
     }
 
@@ -324,7 +394,7 @@ export function FolderDialog({ folder, onClose, onSaved }: Props) {
                 id="fd-pergame"
                 type="checkbox"
                 checked={perGame}
-                onChange={(e) => setPerGame(e.target.checked)}
+                onChange={(e) => readNamesFrom('subfolder', e.target.checked)}
               />
               Each subfolder is a game
             </label>
@@ -336,7 +406,52 @@ export function FolderDialog({ folder, onClose, onSaved }: Props) {
                 that&rsquo;s spelled differently, below.
               </span>
             )}
+            <label className="inline-check" htmlFor="fd-pername">
+              <input
+                id="fd-pername"
+                type="checkbox"
+                checked={perName}
+                onChange={(e) => readNamesFrom('file', e.target.checked)}
+              />
+              Each file&rsquo;s name says its game
+            </label>
+            {perName && (
+              <span className="field__hint">
+                For a recorder that keeps every game&rsquo;s clips together and names each one after
+                its game. Say where the game is in the name, below, and each clip is tagged with the
+                game it names.
+              </span>
+            )}
           </div>
+
+          {perName && (
+            <div className="field">
+              <label className="field__label" htmlFor="fd-pattern">
+                File names look like
+              </label>
+              <input
+                id="fd-pattern"
+                type="text"
+                className="mono"
+                placeholder={DEFAULT_FILE_NAME_PATTERN}
+                spellCheck={false}
+                value={pattern}
+                onChange={(e) => setPattern(e.target.value)}
+              />
+              {patternProblem ? (
+                <span className="field__warn">{patternProblem}</span>
+              ) : (
+                <span className="field__hint">
+                  Write <span className="mono">{'{game}'}</span> where the game&rsquo;s name is,{' '}
+                  <span className="mono">*</span> for anything else and{' '}
+                  <span className="mono">#</span> for one digit.{' '}
+                  <span className="mono">{'{game} - *'}</span> reads &ldquo;VALORANT - ace.mp4&rdquo;
+                  as VALORANT; <span className="mono">{'{game} ####-##-## *'}</span> reads
+                  &ldquo;Minecraft 2026-10-21 20-15-33.mp4&rdquo; as Minecraft.
+                </span>
+              )}
+            </div>
+          )}
 
           <div className="field">
             <label className="field__label" htmlFor="fd-watch">
@@ -366,7 +481,7 @@ export function FolderDialog({ folder, onClose, onSaved }: Props) {
               <label className="field__label" htmlFor="fd-dest">
                 Fireshare folder
               </label>
-              {autoSort && perGame ? (
+              {autoSort && byName ? (
                 <p className="field__fixed">By game</p>
               ) : autoSort ? (
                 <p className="field__fixed mono">
@@ -386,7 +501,7 @@ export function FolderDialog({ folder, onClose, onSaved }: Props) {
                 />
               )}
               <span className="field__hint">
-                {autoSort && perGame
+                {autoSort && byName
                   ? `Each clip goes to the folder Fireshare keeps for its game. One whose game has no folder of its own goes to ${dest.trim() || options?.default_folder || 'uploads'}.`
                   : autoSort
                     ? sortedInto
@@ -400,11 +515,13 @@ export function FolderDialog({ folder, onClose, onSaved }: Props) {
 
             <div className="field">
               <label className="field__label" htmlFor="fd-game">
-                Game {!perGame && <span className="field__optional">(optional)</span>}
+                Game {!byName && <span className="field__optional">(optional)</span>}
               </label>
-              {perGame ? (
+              {byName ? (
                 <>
-                  <p className="field__fixed">From each subfolder&rsquo;s name</p>
+                  <p className="field__fixed">
+                    {perGame ? 'From each subfolder’s name' : 'From each file’s name'}
+                  </p>
                   <span className="field__hint">Matched against your library, or chosen below.</span>
                 </>
               ) : (
@@ -448,18 +565,22 @@ export function FolderDialog({ folder, onClose, onSaved }: Props) {
             </div>
           </div>
 
-          {perGame && (
+          {byName && !patternProblem && (
             <div className="field">
-              <span className="field__label">Games by subfolder</span>
-              {gameFolders.length === 0 ? (
+              <span className="field__label">{perGame ? 'Games by subfolder' : 'Games by name'}</span>
+              {nameRows.length === 0 ? (
                 <span className="field__hint">
-                  {path.trim()
-                    ? 'No subfolders here yet. Each one that appears is matched by its name.'
-                    : 'Choose the folder above to see its subfolders.'}
+                  {!path.trim()
+                    ? perGame
+                      ? 'Choose the folder above to see its subfolders.'
+                      : 'Choose the folder above to see the games its files name.'
+                    : perGame
+                      ? 'No subfolders here yet. Each one that appears is matched by its name.'
+                      : 'No file here names a game that way yet. Each name that appears is matched against your library.'}
                 </span>
               ) : (
                 <div className="submap">
-                  {gameFolders.map((s) => {
+                  {nameRows.map((s) => {
                     const chosenGone = s.how === 'chosen' && !inLibrary(s.game)
                     const games = options?.games ?? []
                     return (
@@ -499,9 +620,21 @@ export function FolderDialog({ folder, onClose, onSaved }: Props) {
                   })}
                 </div>
               )}
+              {perName && found && found.unfitCount > 0 && (
+                <span className="field__hint">
+                  {found.unfitCount === 1
+                    ? '1 file here doesn’t fit the pattern'
+                    : `${found.unfitCount} files here don’t fit the pattern`}
+                  , such as <span className="mono">{found.unfit[0]}</span>, and{' '}
+                  {found.unfitCount === 1 ? 'goes' : 'go'} without a game.
+                </span>
+              )}
               <span className="field__hint">
-                A subfolder named like nothing in your library holds its clips back until you choose
-                a game for it or add one in Fireshare; they go on their own once you do.
+                {perGame
+                  ? 'A subfolder named like nothing in your library'
+                  : 'A name that matches nothing in your library'}{' '}
+                holds its clips back until you choose a game for it or add one in Fireshare; they go
+                on their own once you do.
               </span>
             </div>
           )}
@@ -558,6 +691,59 @@ export function FolderDialog({ folder, onClose, onSaved }: Props) {
                   ? 'A tag this folder used is no longer offered by Fireshare: deleted, or now only on private media. It is left off uploads.'
                   : 'Every upload from this folder gets these tags.'}
               </span>
+            )}
+          </div>
+
+          <div className="field">
+            <label className="field__label" htmlFor="fd-collection">
+              Collection <span className="field__optional">(optional)</span>
+            </label>
+            {options && !collections ? (
+              <>
+                <p className="field__fixed">No collections</p>
+                <span className="field__hint">
+                  This Fireshare doesn&rsquo;t offer collections to upload tokens. It needs version
+                  1.10 or newer.
+                </span>
+              </>
+            ) : (
+              <>
+                <Select
+                  id="fd-collection"
+                  value={collection}
+                  placeholder="No collection"
+                  options={[
+                    { value: '', label: 'No collection' },
+                    ...(collections ?? []).map((c) => ({
+                      value: c.uuid,
+                      label: c.title,
+                      note: c.access && c.access !== 'public' ? 'starts private' : undefined,
+                    })),
+                    // Still reads as a choice, rather than as its uuid.
+                    ...(collection && !chosenCollection
+                      ? [{ value: collection, label: 'A collection Fireshare no longer offers' }]
+                      : []),
+                  ]}
+                  onChange={setCollection}
+                  onOpen={() => void refresh()}
+                  status={listStatus}
+                />
+                {collectionGone ? (
+                  <span className="field__warn">
+                    Fireshare no longer offers this collection: it was deleted, or this account can
+                    no longer manage collections. Videos from this folder wait until you choose
+                    another, or No collection.
+                  </span>
+                ) : (
+                  <span className="field__hint">
+                    {collections && collections.length === 0
+                      ? 'None to choose from. Adding to a collection takes an account that may manage collections, and at least one collection in Fireshare.'
+                      : collection
+                        ? `Every video from this folder is added to it${images ? '; images aren’t, since collections hold videos only' : ''}.${startsPrivate ? ' It isn’t public, so uploads into it start private and stay out of your public feeds.' : ''}`
+                        : 'Every video from this folder is added to the collection you choose.'}
+                  </span>
+                )}
+              </>
             )}
           </div>
 
@@ -701,7 +887,9 @@ export function FolderDialog({ folder, onClose, onSaved }: Props) {
           <button
             type="submit"
             className="btn btn--primary"
-            disabled={busy || (!editing && !path.trim()) || (!video && !images)}
+            disabled={
+              busy || (!editing && !path.trim()) || (!video && !images) || Boolean(patternProblem)
+            }
           >
             {busy ? 'Saving…' : editing ? 'Save changes' : 'Start watching'}
           </button>

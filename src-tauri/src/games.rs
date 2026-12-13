@@ -12,6 +12,11 @@
 //! by hand where it does not. A subfolder that matches nothing and has had
 //! nothing chosen holds its files back rather than guessing: a clip tagged with
 //! the wrong game is worse than one that waits.
+//!
+//! A recorder that keeps every clip in one folder can name each after its game
+//! instead. A folder can read the game from there too, with a pattern (see
+//! `file_names`), and what the pattern finds goes through the same matching
+//! and the same choices a subfolder's name does.
 
 use std::path::Path;
 
@@ -19,16 +24,86 @@ use serde::Serialize;
 
 use crate::api::discovery::UploadOptions;
 use crate::config::{SubfolderGame, WatchedFolder};
+use crate::file_names::{self, Pattern};
 
-/// Why an upload is waiting: its subfolder names no game the library has. A
-/// prefix, so the rows it marks can be found again once that changes. Holds no
-/// `%` or `_`, which the ledger's LIKE would read as wildcards.
-pub const UNMATCHED: &str = "No game in your library is named like the folder";
+/// Why an upload is waiting: the name its game is read from names no game the
+/// library has. A prefix, so the rows it marks can be found again once that
+/// changes. Holds no `%` or `_`, which the ledger's LIKE would read as
+/// wildcards, and is the start of what 1.2.0 wrote, so rows from then are
+/// found too.
+pub const UNMATCHED: &str = "No game in your library is named like";
+
+/// Where a folder gets the game for each of its files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Source {
+    /// The folder's own game, the same for everything in it.
+    Folder,
+    /// The name of the subfolder the file is in.
+    Subfolder,
+    /// The file's own name, read with the folder's pattern.
+    FileName,
+}
+
+/// Where this folder gets its files' games. A subfolder wins over a file name,
+/// though the settings never turn both on.
+pub fn source(folder: &WatchedFolder) -> Source {
+    if folder.game_from_subfolder {
+        Source::Subfolder
+    } else if folder.game_from_file_name {
+        Source::FileName
+    } else {
+        Source::Folder
+    }
+}
+
+/// Whether each file's game is read from a name, rather than being the
+/// folder's.
+pub fn reads_names(folder: &WatchedFolder) -> bool {
+    source(folder) != Source::Folder
+}
+
+/// The folder's file name pattern, or the default when it has none of its own.
+pub fn pattern_of(folder: &WatchedFolder) -> Result<Pattern, String> {
+    Pattern::parse(folder.file_name_pattern.as_deref().unwrap_or(file_names::DEFAULT))
+}
+
+/// The name a file's game is read from: the subfolder it is in, or what the
+/// folder's pattern finds in its name. None when the folder has one game for
+/// everything, or when the file has no such name: it is in the root itself,
+/// or named unlike the pattern. Such a file is sent without a game.
+pub fn name_for(folder: &WatchedFolder, file: &Path) -> Option<String> {
+    match source(folder) {
+        Source::Folder => None,
+        Source::Subfolder => subfolder_of(&folder.path, file),
+        Source::FileName => pattern_of(folder).ok()?.game_in_file(file),
+    }
+}
+
+/// The name, as a person would place it: the folder "X", or "X" in the
+/// file's name.
+pub fn describe(folder: &WatchedFolder, name: &str) -> String {
+    match source(folder) {
+        Source::FileName => format!("\"{name}\" in the file's name"),
+        _ => format!("the folder \"{name}\""),
+    }
+}
 
 pub fn unmatched_reason(subfolder: &str) -> String {
     format!(
-        "{UNMATCHED} \"{subfolder}\". Add it in Fireshare, or choose one in the folder's settings."
+        "{UNMATCHED} the folder \"{subfolder}\". Add it in Fireshare, or choose one in the \
+         folder's settings."
     )
+}
+
+/// `unmatched_reason`, for whichever kind of name the folder reads.
+pub fn unmatched_reason_for(folder: &WatchedFolder, name: &str) -> String {
+    match source(folder) {
+        Source::FileName => format!(
+            "{UNMATCHED} \"{name}\", from the file's name. Add it in Fireshare, or choose one in \
+             the folder's settings."
+        ),
+        _ => unmatched_reason(name),
+    }
 }
 
 /// Names shorter than this are never matched by containment: "cs" is inside
@@ -160,15 +235,66 @@ pub struct SubfolderStatus {
     /// What matching by name gives, whatever was chosen, so the settings can
     /// say what going back to that would mean.
     pub matched: Option<String>,
-    /// On disk right now. A choice for a subfolder that has gone is kept and
-    /// shown, so it can be seen and dropped.
+    /// On disk right now: the subfolder, or a file whose name it was read
+    /// from. A choice for a name that has gone is kept and shown, so it can be
+    /// seen and dropped.
     pub present: bool,
 }
 
 /// Every subfolder of the folder with its game: those on disk, and any chosen
 /// one that is no longer there.
 pub fn status(folder: &WatchedFolder, options: Option<&UploadOptions>) -> Vec<SubfolderStatus> {
-    let mut out: Vec<SubfolderStatus> = on_disk(&folder.path)
+    status_of(folder, on_disk(&folder.path), options)
+}
+
+/// Each name read from these files with its game, and any chosen name that
+/// none of them has any more: the file name counterpart of `status`.
+pub fn names_status<'a>(
+    folder: &WatchedFolder,
+    files: impl IntoIterator<Item = &'a Path>,
+    options: Option<&UploadOptions>,
+) -> Vec<SubfolderStatus> {
+    status_of(folder, names_in(folder, files).found, options)
+}
+
+/// What a folder's pattern makes of some files.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct NamesFound {
+    /// Each name once, without regard to case, in order: the first spelling
+    /// met is the one kept.
+    pub found: Vec<String>,
+    /// The names of files that do not fit the pattern, and so have no game.
+    pub unfit: Vec<String>,
+}
+
+/// The names the folder's pattern reads from these files.
+pub fn names_in<'a>(folder: &WatchedFolder, files: impl IntoIterator<Item = &'a Path>) -> NamesFound {
+    let mut out = NamesFound::default();
+    for file in files {
+        match name_for(folder, file) {
+            Some(name) => {
+                if !out.found.iter().any(|n| n.eq_ignore_ascii_case(&name)) {
+                    out.found.push(name);
+                }
+            }
+            None => {
+                if let Some(file_name) = file.file_name().and_then(|n| n.to_str()) {
+                    out.unfit.push(file_name.to_string());
+                }
+            }
+        }
+    }
+    out.found.sort_by_key(|n| n.to_lowercase());
+    out.unfit.sort_by_key(|n| n.to_lowercase());
+    out
+}
+
+fn status_of(
+    folder: &WatchedFolder,
+    present: Vec<String>,
+    options: Option<&UploadOptions>,
+) -> Vec<SubfolderStatus> {
+    let mut out: Vec<SubfolderStatus> = present
         .into_iter()
         .map(|name| {
             let resolved = resolve(folder, &name, options);
@@ -258,6 +384,7 @@ mod tests {
                 image: vec![],
             },
             tags: None,
+            collections: None,
         }
     }
 
@@ -277,6 +404,9 @@ mod tests {
             game_from_subfolder: true,
             subfolder_games: choices,
             title_template: None,
+            game_from_file_name: false,
+            file_name_pattern: None,
+            collection: None,
             tag_ids: Vec::new(),
             watch_mode: WatchMode::Auto,
         }
@@ -398,5 +528,89 @@ mod tests {
             choice("CS2", Some("")),
         ]);
         assert_eq!(tidy, vec![choice("CS2", None)]);
+    }
+
+    fn by_file_name(pattern: Option<&str>) -> WatchedFolder {
+        let mut f = folder(Vec::new());
+        f.game_from_subfolder = false;
+        f.game_from_file_name = true;
+        f.file_name_pattern = pattern.map(str::to_string);
+        f
+    }
+
+    #[test]
+    fn a_folder_reading_file_names_finds_the_game_where_its_pattern_says() {
+        let f = by_file_name(None);
+        assert_eq!(name_for(&f, Path::new("/clips/VALORANT - ace.mp4")).as_deref(), Some("VALORANT"));
+        assert_eq!(
+            name_for(&f, Path::new("/clips/ARC Raiders/Arc Raiders - raid.mp4")).as_deref(),
+            Some("Arc Raiders"),
+            "the subfolder says nothing here"
+        );
+        assert_eq!(name_for(&f, Path::new("/clips/Replay 2026-10-21.mp4")), None);
+
+        let own = by_file_name(Some("{game}_*"));
+        assert_eq!(name_for(&own, Path::new("/clips/Valorant_replay.mp4")).as_deref(), Some("Valorant"));
+    }
+
+    /// What a file's name says goes through the same matching, and the same
+    /// choices, as a subfolder's name.
+    #[test]
+    fn a_name_from_a_file_is_matched_and_chosen_for_as_a_subfolder_s_is() {
+        let mut f = by_file_name(None);
+        f.subfolder_games = vec![choice("CS2", Some("Counter-Strike 2"))];
+        let lib = library();
+
+        let name = name_for(&f, Path::new("/clips/cs2 - clutch.mp4")).unwrap();
+        assert_eq!(
+            resolve(&f, &name, Some(&lib)),
+            Resolved { game: Some("Counter-Strike 2".into()), how: How::Chosen }
+        );
+        let name = name_for(&f, Path::new("/clips/arc raiders - raid.mp4")).unwrap();
+        assert_eq!(resolve(&f, &name, Some(&lib)).game.as_deref(), Some("ARC Raiders"));
+        let name = name_for(&f, Path::new("/clips/Mystery Game - what.mp4")).unwrap();
+        assert!(!resolve(&f, &name, Some(&lib)).settled());
+    }
+
+    #[test]
+    fn a_folder_with_one_game_reads_no_names_and_a_subfolder_wins_over_a_file_name() {
+        let mut f = by_file_name(None);
+        f.game_from_file_name = false;
+        assert_eq!(source(&f), Source::Folder);
+        assert_eq!(name_for(&f, Path::new("/clips/VALORANT - ace.mp4")), None);
+
+        f.game_from_subfolder = true;
+        f.game_from_file_name = true;
+        assert_eq!(source(&f), Source::Subfolder);
+        assert_eq!(name_for(&f, Path::new("/clips/Halo/VALORANT - ace.mp4")).as_deref(), Some("Halo"));
+    }
+
+    #[test]
+    fn each_name_is_listed_once_and_files_that_do_not_fit_are_kept_apart() {
+        let f = by_file_name(None);
+        let files = [
+            "/clips/VALORANT - a.mp4",
+            "/clips/valorant - b.mp4",
+            "/clips/Halo Infinite - c.mp4",
+            "/clips/Replay 1.mp4",
+        ];
+        let found = names_in(&f, files.iter().map(Path::new));
+        assert_eq!(found.found, vec!["Halo Infinite", "VALORANT"]);
+        assert_eq!(found.unfit, vec!["Replay 1.mp4"]);
+
+        let status = names_status(&f, files.iter().map(Path::new), Some(&library()));
+        assert_eq!(status.len(), 2);
+        assert!(status.iter().all(|s| s.how == How::Matched && s.present));
+    }
+
+    /// Clips that 1.2.0 held back for their subfolder must still be found, and
+    /// released, by the shorter prefix.
+    #[test]
+    fn every_unmatched_reason_starts_with_the_prefix_the_ledger_looks_for() {
+        assert!(unmatched_reason("Mystery").starts_with(UNMATCHED));
+        assert!(unmatched_reason_for(&by_file_name(None), "Mystery").starts_with(UNMATCHED));
+        let from_1_2_0 = "No game in your library is named like the folder \"Mystery\". Add it in \
+                          Fireshare, or choose one in the folder's settings.";
+        assert!(from_1_2_0.starts_with(UNMATCHED));
     }
 }

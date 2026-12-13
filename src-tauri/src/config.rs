@@ -88,9 +88,20 @@ pub struct WatchedFolder {
     /// `include_subfolders`.
     #[serde(default)]
     pub game_from_subfolder: bool,
-    /// Subfolders whose game was chosen by hand, for when the name alone
-    /// would pick the wrong game or none. Everything else is matched by name;
-    /// see `games`.
+    /// Take each file's game from its own name, read with
+    /// `file_name_pattern`. For a recorder that keeps every game's clips in
+    /// one folder and names them after the game. Ignored while
+    /// `game_from_subfolder` is on; the settings offer one or the other.
+    #[serde(default)]
+    pub game_from_file_name: bool,
+    /// Where the game is in a file's name, e.g. `{game} - *`. None: the
+    /// default, `file_names::DEFAULT`.
+    #[serde(default)]
+    pub file_name_pattern: Option<String>,
+    /// Games chosen by hand, for when a name alone would pick the wrong game
+    /// or none. Keyed by the name the game is read from: a subfolder's, or
+    /// what the pattern finds in a file's name. Everything else is matched by
+    /// name; see `games`.
     #[serde(default)]
     pub subfolder_games: Vec<SubfolderGame>,
     /// How uploads from this folder are titled, e.g. `{game} — {date}`. None
@@ -102,15 +113,22 @@ pub struct WatchedFolder {
     /// shown, so a rename there shows up here.
     #[serde(default)]
     pub tag_ids: Vec<i64>,
+    /// The Fireshare collection every video from this folder is added to, by
+    /// its uuid. Images are never added: collections hold videos only. Its
+    /// title comes from Fireshare each time it is shown, as tags' names do.
+    #[serde(default)]
+    pub collection: Option<String>,
     #[serde(default)]
     pub watch_mode: WatchMode,
 }
 
-/// A subfolder's game, chosen by hand.
+/// A subfolder's game, chosen by hand. In a folder that reads games from file
+/// names, the game for one name read from them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubfolderGame {
-    /// The subfolder's name, as it is on disk. Matched without regard to case,
-    /// since Windows does not regard it either.
+    /// The subfolder's name, as it is on disk, or the name read from files.
+    /// Matched without regard to case, since Windows does not regard it either.
+    /// Called `subfolder` because that is what settings files already hold.
     pub subfolder: String,
     /// None: its files are sent without a game. Not the same as leaving the
     /// subfolder out of this list, which matches it by name.
@@ -375,6 +393,9 @@ mod tests {
                 SubfolderGame { subfolder: "Desktop".into(), game: None },
             ],
             title_template: None,
+            game_from_file_name: false,
+            file_name_pattern: None,
+            collection: None,
             tag_ids: Vec::new(),
             watch_mode: WatchMode::Auto,
         });
