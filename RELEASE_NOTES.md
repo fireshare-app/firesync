@@ -1,9 +1,15 @@
 ## New
 
-- A folder can take each clip's game from the subfolder it is in. Turn on **Each subfolder is a game** on the folder your recorder keeps its per-game folders in — Segra and ShadowPlay both do — and a game you play for the first time needs nothing added in Firesync
-- Subfolder names are matched against your library, ignoring case and punctuation. A subfolder spelled differently from its game gets a game of your choosing, or no game, in the folder's settings
-- A subfolder that matches nothing holds its clips back as needing attention rather than filing them under the wrong game. They go on their own once you choose a game for it, or add one in Fireshare
+- A folder can take each clip's game from its file name, for a recorder that keeps every game's clips together. Turn on **Each file's name says its game** and say where the game is in the name: "{game} - *" reads "VALORANT - ace.mp4" as VALORANT. * stands for anything and # for one digit
+- Names read from files are matched against your library the way subfolder names are. One that matches nothing holds its clips back until you choose a game for it in the folder's settings, or add it in Fireshare
+- A folder can add every video it uploads to a Fireshare collection. Needs Fireshare 1.10 and an account allowed to manage collections
+
+## Improved
+
+- When Fireshare refuses an upload, Activity shows Fireshare's own reason
 
 ## Good to know
 
-- To switch from one watched folder per game to the folder above them, stop watching the per-game folders first. A folder can't be watched with its subfolders while one of them is watched on its own, or its clips would be uploaded twice
+- Videos added to a collection that isn't public start private, so they stay out of your public feeds
+- Images aren't added to collections, which hold videos only
+- If a folder's collection is deleted in Fireshare, its videos wait until you choose another collection or none, rather than uploading without it
