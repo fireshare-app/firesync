@@ -120,6 +120,12 @@ pub struct WatchedFolder {
     pub collection: Option<String>,
     #[serde(default)]
     pub watch_mode: WatchMode,
+    /// A Steam Game Recording clips folder. Each clip in it is a folder of
+    /// DASH segments rather than a file, and is made into an MP4 before it is
+    /// sent; its game comes from the clip's Steam app id. See `steam`. The
+    /// subfolder and file name settings mean nothing here and are left off.
+    #[serde(default)]
+    pub steam_recordings: bool,
 }
 
 /// A subfolder's game, chosen by hand. In a folder that reads games from file
@@ -233,6 +239,10 @@ pub struct Settings {
     pub startup: StartupSettings,
     #[serde(default)]
     pub updates: UpdateSettings,
+    /// Where ffmpeg is, for Steam recordings. None looks on PATH and where
+    /// winget installs it. A folder means the ffmpeg inside it.
+    #[serde(default)]
+    pub ffmpeg_path: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -291,6 +301,7 @@ impl Default for Settings {
             transfers: TransferSettings::default(),
             startup: StartupSettings::default(),
             updates: UpdateSettings::default(),
+            ffmpeg_path: None,
         }
     }
 }
@@ -366,6 +377,8 @@ mod tests {
         assert_eq!(settings.folders.len(), 1);
         assert!(!settings.folders[0].game_from_subfolder, "a folder from before is one game");
         assert!(settings.folders[0].subfolder_games.is_empty());
+        assert!(!settings.folders[0].steam_recordings, "a folder from before holds files");
+        assert_eq!(settings.ffmpeg_path, None);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -398,6 +411,7 @@ mod tests {
             collection: None,
             tag_ids: Vec::new(),
             watch_mode: WatchMode::Auto,
+            steam_recordings: false,
         });
         save(&dir, &settings).unwrap();
 

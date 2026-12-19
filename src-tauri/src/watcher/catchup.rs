@@ -242,6 +242,7 @@ mod tests {
             collection: None,
             tag_ids: Vec::new(),
             watch_mode: crate::config::WatchMode::Auto,
+            steam_recordings: false,
         };
         let ledger = Ledger::open(&dir.join("l.sqlite")).unwrap();
         Scratch { dir, folder, ledger }

@@ -44,6 +44,8 @@ pub struct AppState {
     pub watchers: Mutex<Watchers>,
     pub queue: Arc<QueueControl>,
     pub token: Arc<TokenCache>,
+    /// Steam game names, and where recordings are made into MP4s.
+    pub steam: Arc<crate::steam::Steam>,
     /// When each folder was last compared with the ledger.
     swept: Mutex<std::collections::HashMap<String, std::time::Instant>>,
 }
@@ -61,6 +63,7 @@ impl AppState {
     ) -> Result<(Self, UnboundedReceiver<WatchEvent>)> {
         let settings = config::load(&app_data_dir);
         let ledger = Ledger::open(&app_data_dir.join("ledger.sqlite"))?;
+        let app_data_dir_for_steam = app_data_dir.clone();
         let (tx, rx): (UnboundedSender<WatchEvent>, _) = tokio::sync::mpsc::unbounded_channel();
 
         Ok((
@@ -73,6 +76,7 @@ impl AppState {
                 watchers: Mutex::new(Watchers::new(tx)),
                 queue: Arc::new(QueueControl::new()),
                 token: Arc::new(token),
+                steam: Arc::new(crate::steam::Steam::new(&app_data_dir_for_steam)),
                 swept: Mutex::new(std::collections::HashMap::new()),
             },
             rx,
@@ -428,6 +432,9 @@ pub struct NewFolder {
     /// Upload what is already there, instead of leaving it as baseline.
     #[serde(default)]
     pub upload_existing: bool,
+    /// A Steam Game Recording folder. See `WatchedFolder::steam_recordings`.
+    #[serde(default)]
+    pub steam_recordings: bool,
 }
 
 fn default_true() -> bool {
@@ -580,6 +587,7 @@ pub fn list_subfolders(
         collection: None,
         tag_ids: Vec::new(),
         watch_mode: crate::config::WatchMode::Auto,
+        steam_recordings: false,
     };
     games::status(&probe, state.options.snapshot().options.as_ref())
 }
@@ -656,6 +664,7 @@ fn probe_folder(path: &str, include_subfolders: bool) -> WatchedFolder {
         tag_ids: Vec::new(),
         collection: None,
         watch_mode: crate::config::WatchMode::Auto,
+        steam_recordings: false,
     }
 }
 
@@ -759,7 +768,15 @@ pub async fn add_folder(
     // Stored resolved, because that is the form the watcher reports paths in.
     // Keeping the raw string would let the same folder be added twice under two
     // names, and would file its files under two identities in the ledger.
-    let path = crate::watcher::canonical(&path);
+    //
+    // For Steam, the clips folder rather than the recording folder above it:
+    // Steam keeps its background recording beside the clips, writing into it
+    // every few seconds of every game, and none of that is a clip.
+    let path = if folder.steam_recordings {
+        crate::watcher::canonical(&crate::steam::clips_dir(&path))
+    } else {
+        crate::watcher::canonical(&path)
+    };
 
     let existing = state.snapshot().folders;
     if existing.iter().any(|f| f.path == path) {
@@ -777,14 +794,18 @@ pub async fn add_folder(
             parent.path.display()
         )));
     }
-    // A folder per game is watched with its subfolders, whatever the box says.
-    let include_subfolders = folder.include_subfolders || folder.game_from_subfolder;
+    // A folder per game is watched with its subfolders, whatever the box says,
+    // and so is a Steam folder, whose recordings are three folders down.
+    let steam = folder.steam_recordings;
+    let include_subfolders = folder.include_subfolders || folder.game_from_subfolder || steam;
     if include_subfolders {
         watched_inside(&existing, &path, None)?;
     }
 
-    let media = if folder.media.is_empty() { vec![MediaKind::Video] } else { folder.media };
-    let by_file_name = folder.game_from_file_name && !folder.game_from_subfolder;
+    // A Steam recording is a video, and its game is its app id: the folder's
+    // own game, and reading games from names, have nothing to say about it.
+    let media = if folder.media.is_empty() || steam { vec![MediaKind::Video] } else { folder.media };
+    let by_file_name = folder.game_from_file_name && !folder.game_from_subfolder && !steam;
     let file_name_pattern = tidy_pattern(by_file_name, folder.file_name_pattern)?;
     let record = WatchedFolder {
         id: uuid::Uuid::new_v4().to_string(),
@@ -793,12 +814,12 @@ pub async fn add_folder(
         include_subfolders,
         media,
         dest_folder: folder.dest_folder,
-        game: folder.game,
+        game: if steam { None } else { folder.game },
         min_size_bytes: folder.min_size_bytes,
         max_size_bytes: folder.max_size_bytes,
         after_upload: folder.after_upload,
         auto_sort_by_game: folder.auto_sort_by_game,
-        game_from_subfolder: folder.game_from_subfolder,
+        game_from_subfolder: folder.game_from_subfolder && !steam,
         game_from_file_name: by_file_name,
         file_name_pattern,
         subfolder_games: games::tidy_choices(folder.subfolder_games),
@@ -806,6 +827,7 @@ pub async fn add_folder(
         tag_ids: folder.tag_ids,
         collection: tidy_collection(folder.collection),
         watch_mode: folder.watch_mode,
+        steam_recordings: steam,
     };
 
     // Snapshot what is already here BEFORE watching, so nothing that predates
@@ -948,6 +970,18 @@ impl AppState {
 
     /// Change a folder's rules in place. See `update_folder`.
     pub fn update_folder(&self, id: &str, rules: FolderRules) -> Result<()> {
+        // Whether a folder holds Steam recordings is fixed when it is added,
+        // as its path is: its ledger rows are sessions, not files, and the
+        // same rows cannot be both. What it fixes stays fixed here too.
+        let steam = self.snapshot().folders.iter().any(|f| f.id == id && f.steam_recordings);
+        let mut rules = rules;
+        if steam {
+            rules.include_subfolders = true;
+            rules.game_from_subfolder = false;
+            rules.game_from_file_name = false;
+            rules.game = None;
+            rules.media = vec![MediaKind::Video];
+        }
         let by_file_name = rules.game_from_file_name && !rules.game_from_subfolder;
         let file_name_pattern = tidy_pattern(by_file_name, rules.file_name_pattern)?;
         let mut next = self.snapshot();
@@ -1229,10 +1263,10 @@ pub fn recent_links(state: tauri::State<'_, AppState>, limit: Option<i64>) -> Re
         .into_iter()
         .filter_map(|file| {
             let link = link_for(&file, base.as_deref(), &types)?;
-            let name = std::path::Path::new(&file.path)
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_else(|| file.path.clone());
+            let path = std::path::Path::new(&file.path);
+            let name = crate::steam::display_name(path).unwrap_or_else(|| {
+                path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| file.path.clone())
+            });
             Some(RecentLink { id: file.id, name, link, at: file.updated_at })
         })
         .collect())
@@ -1252,9 +1286,46 @@ fn link_for(file: &FileRow, base: Option<&str>, types: &SupportedTypes) -> Optio
     let hash = file.content_hash.as_deref()?;
     let base = base?;
 
-    let viewer = types.viewer_for(std::path::Path::new(&file.path))?;
+    // A Steam recording's row is its session folder, which has no extension
+    // to read; what went up was an MP4, so it is watched like any video.
+    let path = std::path::Path::new(&file.path);
+    let viewer = types.viewer_for(path).or_else(|| {
+        crate::steam::clip_of(path).map(|_| crate::api::identity::Viewer::Watch)
+    })?;
 
     Some(media_url(base, hash, viewer))
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+
+    fn row(path: &str) -> FileRow {
+        FileRow {
+            id: 1,
+            folder_id: "f".into(),
+            path: path.into(),
+            size: 1,
+            mtime: 1,
+            state: FileState::Done,
+            reason: None,
+            attempts: 0,
+            content_hash: Some("abc".into()),
+            next_try_at: None,
+            observed_at: 1,
+            updated_at: 1,
+        }
+    }
+
+    /// A Steam upload's row is a folder. It still has a page to open.
+    #[test]
+    fn a_steam_recording_s_row_links_to_the_video_it_became() {
+        let types = SupportedTypes::default();
+        let steam = row("/rec/clips/clip_730_20261219_201533/video/bg_730_20261219_201533");
+        let link = link_for(&steam, Some("https://f.example"), &types).unwrap();
+        assert_eq!(link, link_for(&row("/w/clip.mp4"), Some("https://f.example"), &types).unwrap());
+        assert_eq!(link_for(&row("/w/notes.txt"), Some("https://f.example"), &types), None);
+    }
 }
 
 /// Send a notification right now and report what the platform said.
@@ -1290,9 +1361,80 @@ pub fn get_settings(state: tauri::State<'_, AppState>) -> Settings {
 
 #[tauri::command]
 pub fn save_settings(state: tauri::State<'_, AppState>, settings: Settings) -> Result<()> {
+    let ffmpeg_changed = state.snapshot().ffmpeg_path != settings.ffmpeg_path;
     state.persist(settings)?;
     state.resync_watchers();
+    // A path just set may be the ffmpeg some recordings were waiting for.
+    // They are checked again as they go, so a path just as wrong waits again.
+    if ffmpeg_changed {
+        state.release_ffmpeg_waits();
+    }
     Ok(())
+}
+
+impl AppState {
+    /// Put back in the queue every Steam recording that waited because ffmpeg
+    /// could not be found.
+    pub fn release_ffmpeg_waits(&self) -> usize {
+        let mut released = 0;
+        for folder in self.snapshot().folders.iter().filter(|f| f.steam_recordings) {
+            let Ok(waiting) =
+                self.ledger.failed_for_reason(&folder.id, crate::steam::remux::FFMPEG_MISSING)
+            else {
+                continue;
+            };
+            released += waiting.iter().filter(|row| self.ledger.retry_now(row.id).unwrap_or(false)).count();
+        }
+        if released > 0 {
+            log::info!("{released} Steam recording(s) that waited on ffmpeg are back in the queue");
+        }
+        released
+    }
+}
+
+/// Where Steam keeps its recordings on this machine, for the add dialog to
+/// offer. Only folders that hold clips: see `steam::library::recording_folders`.
+#[tauri::command]
+pub async fn detect_steam_recordings() -> Vec<String> {
+    tokio::task::spawn_blocking(|| {
+        let Some(steam) = crate::steam::library::steam_install() else {
+            return Vec::new();
+        };
+        crate::steam::library::recording_folders(&steam)
+            .into_iter()
+            .map(|p| p.to_string_lossy().to_string())
+            .collect()
+    })
+    .await
+    .unwrap_or_default()
+}
+
+/// Which ffmpeg Steam recordings would be made with, for Settings.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FfmpegStatus {
+    /// The ffmpeg found, when one was.
+    pub path: Option<String>,
+    /// Its `-version` line, when it runs.
+    pub version: Option<String>,
+    /// What is wrong, in words, when nothing usable was found.
+    pub problem: Option<String>,
+}
+
+/// Look for ffmpeg the way an upload will: `path` is what Settings has typed,
+/// saved or not, so the field can say whether it is right before it is saved.
+#[tauri::command]
+pub async fn ffmpeg_status(path: Option<String>) -> FfmpegStatus {
+    match crate::steam::remux::locate(path.as_deref()) {
+        Err(problem) => FfmpegStatus { path: None, version: None, problem: Some(problem) },
+        Ok(found) => {
+            let version = crate::steam::remux::version(&found).await;
+            let problem = version.is_none().then(|| {
+                format!("{} is there, but would not run. Point Settings at a working ffmpeg.", found.display())
+            });
+            FfmpegStatus { path: Some(found.to_string_lossy().to_string()), version, problem }
+        }
+    }
 }
 
 #[tauri::command]
@@ -1524,14 +1666,20 @@ pub fn list_backlog(state: tauri::State<'_, AppState>, folder_id: String) -> Res
         .into_iter()
         .map(|row| {
             let path = PathBuf::from(&row.path);
-            let excluded =
-                crate::queue::rules::evaluate(folder, &path, row.size.max(0) as u64, &types);
+            // A Steam session has no extension for the file rules to read, and
+            // would be excluded by every one of them.
+            let (excluded, name) = if folder.steam_recordings {
+                (
+                    crate::steam::evaluate(folder, &path, row.size.max(0) as u64),
+                    crate::steam::display_name(&path),
+                )
+            } else {
+                (crate::queue::rules::evaluate(folder, &path, row.size.max(0) as u64, &types), None)
+            };
             BacklogFile {
-                name: path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or(&row.path)
-                    .to_string(),
+                name: name.unwrap_or_else(|| {
+                    path.file_name().and_then(|n| n.to_str()).unwrap_or(&row.path).to_string()
+                }),
                 path: row.path,
                 size: row.size,
                 mtime: row.mtime,
@@ -1688,6 +1836,7 @@ mod catch_up_tests {
             collection: None,
             tag_ids: Vec::new(),
             watch_mode: crate::config::WatchMode::Auto,
+            steam_recordings: false,
         });
         state.save(settings).unwrap();
         World { state, rx, root, clips }
@@ -2049,5 +2198,118 @@ mod catch_up_tests {
 
         assert!(sent(&mut w).is_empty(), "turning on subfolders must not upload what is in them");
         assert_eq!(held(&w), vec![("from-last-year.mp4".into(), None)]);
+    }
+}
+
+#[cfg(test)]
+mod steam_app_tests {
+    use super::*;
+    use crate::steam::remux::FFMPEG_MISSING;
+    use crate::steam::tests::{steam_folder, write_session};
+
+    struct World {
+        state: AppState,
+        rx: UnboundedReceiver<WatchEvent>,
+        root: PathBuf,
+        clips: PathBuf,
+    }
+
+    impl Drop for World {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.root);
+        }
+    }
+
+    /// An app watching one Steam clips folder.
+    fn world() -> World {
+        let root = std::env::temp_dir().join(format!("firesync-steamapp-{}", uuid::Uuid::new_v4()));
+        let clips = root.join("SteamRecordings").join("clips");
+        std::fs::create_dir_all(&clips).unwrap();
+        let root = crate::watcher::canonical(&root);
+        let clips = crate::watcher::canonical(&clips);
+        let (state, rx) = AppState::with_token(root.join("data"), TokenCache::empty()).unwrap();
+        let mut settings = state.snapshot();
+        settings.folders.push(steam_folder(&clips));
+        state.save(settings).unwrap();
+        World { state, rx, root, clips }
+    }
+
+    /// A clip saved while Firesync was closed is found at launch, and what is
+    /// sent into the pipeline is the session, not any one of its files.
+    #[test]
+    fn a_clip_saved_while_closed_is_caught_up_as_its_session() {
+        let mut w = world();
+        w.state.ledger.mark_watched("steam", unix_now() - 60).unwrap();
+        let session = write_session(&w.clips, "clip_730_20261219_201533", "bg_730_20261219_201533", 3);
+
+        w.state.resync_watchers();
+
+        let mut sent = Vec::new();
+        while let Ok((_, path)) = w.rx.try_recv() {
+            sent.push(path);
+        }
+        assert!(sent.contains(&session), "{sent:?}");
+        assert!(sent.iter().all(|p| p.extension().is_none_or(|e| e != "m4s")), "no chunk on its own");
+    }
+
+    /// Clips already there when the folder is added are its backlog, as any
+    /// folder's files are: one row per session.
+    #[test]
+    fn what_a_steam_folder_already_has_is_one_row_per_session() {
+        let w = world();
+        write_session(&w.clips, "clip_730_20261219_201533", "bg_730_20261219_201533", 3);
+        write_session(&w.clips, "clip_570_20261219_210000", "a", 1);
+        write_session(&w.clips, "clip_570_20261219_210000", "b", 1);
+        let folder = w.state.snapshot().folders[0].clone();
+        let present = scan_existing(&folder, &SupportedTypes::default());
+        assert_eq!(present.len(), 3);
+        assert_eq!(w.state.ledger.record_baseline("steam", &present, None).unwrap(), 3);
+    }
+
+    /// Pointing Settings at ffmpeg sends what waited for it, and nothing else.
+    #[test]
+    fn setting_where_ffmpeg_is_sends_the_recordings_that_waited_for_it() {
+        let w = world();
+        let ledger = &w.state.ledger;
+        for (path, reason) in [
+            ("/s/clip_1_20261219_000000/video/a", format!("{FFMPEG_MISSING}, which turns Steam recordings into MP4s.")),
+            ("/s/clip_1_20261219_000000/video/b", "ffmpeg could not make an MP4 of this recording: bad".to_string()),
+        ] {
+            ledger.observe("steam", path, 1, 1, None).unwrap();
+            let claim = ledger.claim(1, &[]).unwrap().pop().unwrap();
+            ledger.mark_failed(claim.id, &reason).unwrap();
+        }
+
+        assert_eq!(w.state.release_ffmpeg_waits(), 1);
+        let rows = ledger.recent(10).unwrap();
+        let state = |end: &str| rows.iter().find(|r| r.path.ends_with(end)).unwrap().state;
+        assert_eq!(state("/a"), FileState::Queued);
+        assert_eq!(state("/b"), FileState::Failed, "a recording ffmpeg refused is still refused");
+    }
+
+    /// A Steam folder's ledger rows are sessions. The settings that would read
+    /// its contents as files instead cannot be turned on for it.
+    #[test]
+    fn a_steam_folder_stays_one_however_its_rules_are_changed() {
+        let w = world();
+        let rules: FolderRules = serde_json::from_value(serde_json::json!({
+            "includeSubfolders": false,
+            "media": ["image"],
+            "game": "VALORANT",
+            "gameFromSubfolder": true,
+            "gameFromFileName": true,
+            "titleTemplate": "{game} {date}",
+            "afterUpload": "trash",
+        }))
+        .unwrap();
+        w.state.update_folder("steam", rules).unwrap();
+        let folder = w.state.snapshot().folders[0].clone();
+        assert!(folder.steam_recordings);
+        assert!(folder.include_subfolders);
+        assert_eq!(folder.media, vec![MediaKind::Video]);
+        assert_eq!(folder.game, None);
+        assert!(!folder.game_from_subfolder && !folder.game_from_file_name);
+        assert_eq!(folder.title_template.as_deref(), Some("{game} {date}"), "what does apply, applies");
+        assert_eq!(folder.after_upload, AfterUpload::Trash);
     }
 }

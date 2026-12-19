@@ -409,6 +409,7 @@ mod tests {
             collection: None,
             tag_ids: Vec::new(),
             watch_mode: WatchMode::Auto,
+            steam_recordings: false,
         }
     }
 

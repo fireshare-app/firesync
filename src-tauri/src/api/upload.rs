@@ -86,6 +86,11 @@ pub struct UploadMeta {
     /// The uuid of the collection to add the video to. Never set for an
     /// image: Fireshare refuses one, since collections hold videos only.
     pub collection: Option<String>,
+    /// The Steam app the clip was recorded in. Fireshare looks it up on
+    /// SteamGridDB and links the game, adding it to the library first if it
+    /// is not there yet, which a name alone is never allowed to do: a name
+    /// can be a typo, and an app id names one game or none.
+    pub steam_appid: Option<u32>,
 }
 
 /// The fields every request for a file carries, whole or in chunks.
@@ -105,6 +110,9 @@ fn with_meta(mut form: reqwest::multipart::Form, meta: &UploadMeta) -> reqwest::
     }
     if let Some(collection) = meta.collection.as_deref().filter(|s| !s.is_empty()) {
         form = form.text("collection", collection.to_string());
+    }
+    if let Some(appid) = meta.steam_appid {
+        form = form.text("steam_appid", appid.to_string());
     }
     form
 }
@@ -298,16 +306,20 @@ fn plain_sentence(body: &str) -> Option<String> {
     (!body.is_empty() && body.len() <= 300 && !body.contains('<')).then(|| body.to_string())
 }
 
-/// A 400 body is either JSON with an `unknown_game` error or a plain sentence.
-/// Both should read as something a person can act on.
+/// A 400 body is either JSON with an error and its message, or a plain
+/// sentence. Both should read as something a person can act on.
+///
+/// `unknown_game` was the only JSON error once. A Steam app id brought three
+/// more — no SteamGridDB key, an app SteamGridDB does not know, a game that
+/// could not be added — and each comes with a message written for a person,
+/// which is better than the JSON it arrived in.
 fn friendly_400(body: &str) -> String {
     if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body) {
-        if parsed.get("error").and_then(|v| v.as_str()) == Some("unknown_game") {
-            return parsed
-                .get("message")
-                .and_then(|v| v.as_str())
-                .unwrap_or("That game does not exist in this library.")
-                .to_string();
+        let message = parsed.get("message").and_then(|v| v.as_str()).map(str::trim);
+        match (parsed.get("error").and_then(|v| v.as_str()), message) {
+            (Some(_), Some(message)) if !message.is_empty() => return message.to_string(),
+            (Some("unknown_game"), _) => return "That game does not exist in this library.".to_string(),
+            _ => {}
         }
     }
     if body.trim().is_empty() {
@@ -337,6 +349,56 @@ mod tests {
     fn an_unknown_game_reads_as_something_to_fix() {
         let body = r#"{"error":"unknown_game","message":"No game named \"Apex Legends\" exists in this library. Add it first, or pass game_id."}"#;
         assert!(friendly_400(body).starts_with("No game named"));
+    }
+
+    #[test]
+    fn a_steam_app_fireshare_cannot_find_reads_as_what_fireshare_said() {
+        let body = r#"{"error":"unknown_steam_app","message":"SteamGridDB has no game for Steam app 1. Pass game or game_id instead."}"#;
+        assert!(friendly_400(body).starts_with("SteamGridDB has no game for Steam app 1."));
+        let body = r#"{"error":"steamgriddb_not_configured","message":"steam_appid needs a SteamGridDB API key in Settings > Integrations."}"#;
+        assert!(friendly_400(body).contains("SteamGridDB API key"));
+        assert_eq!(friendly_400(r#"{"error":"unknown_game"}"#), "That game does not exist in this library.");
+    }
+
+    /// The field Fireshare reads, sent the way the others are, and with no
+    /// game name beside it for Fireshare to fall back on and refuse.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_steam_app_id_is_sent_as_its_own_field() {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let body = crate::queue::tests::read_request(&mut stream).unwrap();
+            let reply = r#"{"filename":"a.mp4","folder":"uploads"}"#;
+            let _ = write!(
+                stream,
+                "HTTP/1.1 201 CREATED\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            String::from_utf8_lossy(&body).to_string()
+        });
+
+        let dir = std::env::temp_dir().join(format!("firesync-upload-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Counter-Strike 2 2026-12-19 20-15-33.mp4");
+        std::fs::write(&file, b"video").unwrap();
+        let meta = UploadMeta { steam_appid: Some(730), title: Some("CS2".into()), ..UploadMeta::default() };
+        let result = upload_single(
+            &format!("http://{addr}"),
+            "fsk_test",
+            &file,
+            &meta,
+            Arc::new(AtomicU64::new(0)),
+            Arc::new(Throttle::new()),
+        )
+        .await;
+        assert!(matches!(result, Ok(UploadResult::Accepted { .. })), "{result:?}");
+
+        let body = server.join().unwrap();
+        assert!(body.contains("name=\"steam_appid\"\r\n\r\n730\r\n"), "{body}");
+        assert!(!body.contains("name=\"game\""), "no name is sent with it");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

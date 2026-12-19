@@ -153,6 +153,7 @@ pub struct QueueDeps<F: Fn(UploadEvent) + Send + Sync + 'static> {
     pub token: Arc<TokenCache>,
     pub options: Arc<OptionsCache>,
     pub types: Arc<Mutex<rules::SupportedTypes>>,
+    pub steam: Arc<crate::steam::Steam>,
     pub on_event: Arc<F>,
 }
 
@@ -237,6 +238,7 @@ where
                 let base_url = base_url.clone();
                 let token = token.clone();
                 let types = deps.types.clone();
+                let steam = deps.steam.clone();
                 let stop = deps.control.watch_for_stop(claim.id);
 
                 running.spawn(async move {
@@ -259,6 +261,7 @@ where
                             ChunkPolicy::default(),
                             options,
                             types,
+                            steam,
                         ) => {}
                         _ = stop.cancelled() => {
                             stopped(&stopped_claim, &stopped_ledger, &stopped_events);
@@ -639,6 +642,143 @@ async fn send_chunked(
     SendOutcome::Restart("Ran out of parts to send without the file completing.".into())
 }
 
+/// A Steam recording that cannot go yet, split as every other wait is: by
+/// whether trying again could change anything.
+enum Hold {
+    /// Another try might go: the store did not answer, the disk was busy.
+    Wait(String),
+    /// No try will, until somebody does something: ffmpeg is missing, or the
+    /// recording cannot be made into a video.
+    Attention(String),
+}
+
+/// What a Steam recording is: its clip, the game's name, and which part of
+/// the clip it is.
+struct Recording {
+    clip: crate::steam::Clip,
+    name: Option<String>,
+    part: Option<(usize, usize)>,
+}
+
+/// Read a Steam session's clip and find its game's name.
+///
+/// The name is only for the title and the file name; Fireshare finds the game
+/// from the app id whatever it is called. So a store that cannot be reached is
+/// waited on once, which covers the network not being up yet at login, and
+/// after that the clip goes with the id spelled out rather than not at all.
+async fn recording_facts(
+    claim: &Claim,
+    session: &std::path::Path,
+    steam: &crate::steam::Steam,
+) -> std::result::Result<Recording, Hold> {
+    use crate::steam::library::Named;
+    let Some((_, clip)) = crate::steam::clip_of(session) else {
+        return Err(Hold::Attention("This is not inside a Steam clip folder any more.".into()));
+    };
+    let name = match steam.names.name_for(&clip).await {
+        Named::Found(name) => Some(name),
+        Named::Unknown => None,
+        Named::Unreachable(why) if claim.attempts == 0 => {
+            return Err(Hold::Wait(format!(
+                "Could not ask Steam what app {} is called, for the title. {why}",
+                clip.app_id
+            )))
+        }
+        Named::Unreachable(why) => {
+            log::info!("#{} goes without its game's name: {why}", claim.id);
+            None
+        }
+    };
+    let part = crate::steam::part_of(session);
+    Ok(Recording { clip, name, part })
+}
+
+/// Make the recording into the MP4 that is sent.
+async fn stage(
+    facts: &Recording,
+    session: &std::path::Path,
+    ffmpeg_path: Option<&str>,
+    steam: &crate::steam::Steam,
+) -> std::result::Result<crate::steam::remux::Staged, Hold> {
+    use crate::steam::remux::{self, RemuxError};
+    let ffmpeg = remux::locate(ffmpeg_path).map_err(Hold::Attention)?;
+    let name = crate::steam::upload_name(facts.name.as_deref(), &facts.clip, facts.part);
+    let started = std::time::Instant::now();
+    match remux::remux(&ffmpeg, session, &steam.staging, &name).await {
+        Ok(staged) => {
+            log::info!("Made {} into {name} in {:.1?}", session.display(), started.elapsed());
+            Ok(staged)
+        }
+        Err(RemuxError::Missing(m) | RemuxError::Broken(m)) => Err(Hold::Attention(m)),
+        Err(RemuxError::Local(m)) => Err(Hold::Wait(m)),
+    }
+}
+
+/// Clear the local copy away once the server has it: the file, or for a Steam
+/// recording, its clip. See `reclaim_space` for when this may run at all.
+async fn reclaim(
+    source: &std::path::Path,
+    recording: bool,
+    claim: &Claim,
+    ledger: &Ledger,
+    action: AfterUpload,
+) -> Option<String> {
+    if recording {
+        reclaim_clip(source, &claim.folder_id, ledger, action).await
+    } else {
+        reclaim_space(source, action).await
+    }
+}
+
+/// Remove a Steam clip, but only once every one of its sessions is on the
+/// server. A clip in two parts loses nothing when its first part lands, since
+/// removing the clip then would take the second part with it unsent.
+///
+/// The whole clip folder rather than the session: a clip with a session
+/// missing is one Steam shows as broken, and its thumbnail and timeline are
+/// nobody's once the video has gone.
+async fn reclaim_clip(
+    session: &std::path::Path,
+    folder_id: &str,
+    ledger: &Ledger,
+    action: AfterUpload,
+) -> Option<String> {
+    use crate::ledger::FileState;
+    if matches!(action, AfterUpload::Keep) {
+        return None;
+    }
+    let (clip_dir, _) = crate::steam::clip_of(session)?;
+    let all_sent = crate::steam::sessions_in(&clip_dir).iter().all(|s| {
+        matches!(
+            ledger.state_of(folder_id, &s.to_string_lossy()),
+            Ok(Some(FileState::Done | FileState::Duplicate))
+        )
+    });
+    if !all_sent {
+        log::info!("Keeping {} until every part of it is uploaded", clip_dir.display());
+        return None;
+    }
+    tokio::task::spawn_blocking(move || match action {
+        AfterUpload::Keep => None,
+        AfterUpload::Trash => match trash::delete(&clip_dir) {
+            Ok(()) => Some("Clip moved to trash".to_string()),
+            Err(e) => {
+                log::warn!("Could not trash {}: {e}", clip_dir.display());
+                None
+            }
+        },
+        AfterUpload::Delete => match std::fs::remove_dir_all(&clip_dir) {
+            Ok(()) => Some("Clip deleted locally".to_string()),
+            Err(e) => {
+                log::warn!("Could not delete {}: {e}", clip_dir.display());
+                None
+            }
+        },
+    })
+    .await
+    .unwrap_or(None)
+}
+
 async fn run_one<F>(
     claim: Claim,
     base_url: &str,
@@ -650,34 +790,64 @@ async fn run_one<F>(
     policy: ChunkPolicy,
     options: Arc<OptionsCache>,
     types: Arc<Mutex<rules::SupportedTypes>>,
+    steam: Arc<crate::steam::Steam>,
 ) where
     F: Fn(UploadEvent) + Send + Sync + 'static,
 {
     let path = std::path::PathBuf::from(&claim.path);
 
-    // The file may have been moved or deleted between being queued and being
-    // sent. That is not a failure worth retrying.
-    if !path.is_file() {
-        log::warn!("#{} {} is no longer on disk", claim.id, claim.path);
-        let _ = ledger.mark_failed(claim.id, "The file is no longer on disk.");
-        emit(&on_event, &claim, "failed", Some("The file is no longer on disk."), None);
-        return;
-    }
-
-    let folder = settings
-        .lock()
-        .expect("settings mutex")
-        .folders
-        .iter()
-        .find(|f| f.id == claim.folder_id)
-        .cloned();
+    let (folder, ffmpeg_path) = {
+        let settings = settings.lock().expect("settings mutex");
+        let folder = settings.folders.iter().find(|f| f.id == claim.folder_id).cloned();
+        (folder, settings.ffmpeg_path.clone())
+    };
     let Some(folder) = folder else {
         // The folder was removed while this file was in flight.
         let _ = ledger.release(claim.id);
         return;
     };
 
-    let game = match pick_game(&folder, &path, &options, base_url, token).await {
+    // The file may have been moved or deleted between being queued and being
+    // sent. That is not a failure worth retrying. A Steam recording is a
+    // folder, and the same goes for it.
+    let on_disk = if folder.steam_recordings { path.is_dir() } else { path.is_file() };
+    if !on_disk {
+        let reason = if folder.steam_recordings {
+            "The recording is no longer on disk."
+        } else {
+            "The file is no longer on disk."
+        };
+        log::warn!("#{} {} is no longer on disk", claim.id, claim.path);
+        let _ = ledger.mark_failed(claim.id, reason);
+        emit(&on_event, &claim, "failed", Some(reason), None);
+        return;
+    }
+
+    // What a Steam recording is, before anything is decided about where it
+    // goes: its game's name is what it is filed and titled by.
+    let recording = if folder.steam_recordings {
+        match recording_facts(&claim, &path, &steam).await {
+            Ok(facts) => Some(facts),
+            Err(Hold::Wait(message)) => {
+                retry_later(&claim, &ledger, &on_event, &message);
+                return;
+            }
+            Err(Hold::Attention(reason)) => {
+                log::warn!("#{} waiting: {reason}", claim.id);
+                let _ = ledger.mark_failed(claim.id, &reason);
+                emit(&on_event, &claim, "failed", Some(&reason), None);
+                return;
+            }
+        }
+    } else {
+        None
+    };
+
+    let picked = match &recording {
+        Some(facts) => Picked::Game(facts.name.clone()),
+        None => pick_game(&folder, &path, &options, base_url, token).await,
+    };
+    let game = match picked {
         Picked::Game(game) => game,
         Picked::Wait(message) => {
             retry_later(&claim, &ledger, &on_event, &message);
@@ -741,17 +911,65 @@ async fn run_one<F>(
     };
 
     let mut meta = destination_for(&folder, game.as_deref(), &rules, &path);
-    meta.title = crate::titles::for_file(
-        folder.title_template.as_deref(),
-        game.as_deref(),
-        &folder.path,
-        &path,
-    );
+    meta.title = match &recording {
+        Some(facts) => crate::steam::title(
+            folder.title_template.as_deref(),
+            game.as_deref(),
+            &folder.path,
+            &facts.clip,
+            facts.part,
+        ),
+        None => crate::titles::for_file(folder.title_template.as_deref(), game.as_deref(), &folder.path, &path),
+    };
+    if let Some(facts) = &recording {
+        // The app id, not the name, says which game it is. The name is only
+        // ever sent for a shortcut, which has no app id, and then only when it
+        // is the name of a game the library already has: anything else is the
+        // `unknown_game` refusal that fails the upload.
+        meta.steam_appid = facts.clip.steam_app();
+        meta.game = match (meta.steam_appid, game.as_deref()) {
+            (None, Some(name)) => options
+                .fresh(base_url, token, RULES_MAX_AGE)
+                .await
+                .ok()
+                .and_then(|library| games::auto_match(name, &library)),
+            _ => None,
+        };
+    }
     meta.tag_ids = tags_to_send(&folder, &options, base_url, token).await;
     meta.collection = collection;
     let after_upload = folder.after_upload;
 
+    // A Steam recording is sent as the MP4 made of it, and everything from
+    // here on is about that file. `source` stays the recording, for the
+    // ledger and for clearing it away afterwards. The MP4 is deleted when
+    // `staged` goes, at the end of this upload however it ends.
+    let source = path;
+    let staged = match &recording {
+        Some(facts) => match stage(facts, &source, ffmpeg_path.as_deref(), &steam).await {
+            Ok(staged) => Some(staged),
+            Err(Hold::Wait(message)) => {
+                retry_later(&claim, &ledger, &on_event, &message);
+                return;
+            }
+            Err(Hold::Attention(reason)) => {
+                log::warn!("#{} failed: {reason}", claim.id);
+                let _ = ledger.mark_failed(claim.id, &reason);
+                emit(&on_event, &claim, "failed", Some(&reason), None);
+                return;
+            }
+        },
+        None => None,
+    };
+    let path = staged.as_ref().map(|s| s.file.clone()).unwrap_or_else(|| source.clone());
+
     let file_size = tokio::fs::metadata(&path).await.map(|m| m.len()).unwrap_or(0);
+    // Progress is out of what is sent, which for a recording is the MP4, a
+    // little smaller than the segments it was made from.
+    let mut claim = claim;
+    if staged.is_some() {
+        claim.size = file_size as i64;
+    }
     let started = std::time::Instant::now();
     log::info!(
         "#{} starting {} ({} bytes, attempt {}) to {}{}",
@@ -769,7 +987,12 @@ async fn run_one<F>(
     // the moment the server confirms, so anything computed from its contents
     // has to already exist by then. Reading the 16 MB header is cheap next to
     // the upload that follows.
-    let hash = match claim.content_hash.clone() {
+    //
+    // A recording's MP4 is made afresh for every attempt, so its hash is too.
+    // It should come out the same each time; if it does not — a new ffmpeg in
+    // between — parts sent of the old one must not be resumed onto.
+    let known_hash = if staged.is_some() { None } else { claim.content_hash.clone() };
+    let hash = match known_hash {
         Some(hash) => Some(hash),
         None => {
             let for_hash = path.clone();
@@ -777,6 +1000,10 @@ async fn run_one<F>(
                 .await
             {
                 Ok(Ok(hash)) => {
+                    if claim.content_hash.as_deref().is_some_and(|old| old != hash) {
+                        log::info!("#{} is not the same file it was last time; starting it over", claim.id);
+                        let _ = ledger.clear_chunks(claim.id);
+                    }
                     let _ = ledger.record_hash(claim.id, &hash);
                     Some(hash)
                 }
@@ -808,7 +1035,7 @@ async fn run_one<F>(
                 if answer.exists {
                     log::info!("#{} is already in the library; nothing sent", claim.id);
                     let _ = ledger.mark_duplicate(claim.id, answer.url.as_deref());
-                    let removed = reclaim_space(&path, after_upload).await;
+                    let removed = reclaim(&source, recording.is_some(), &claim, &ledger, after_upload).await;
                     on_event(UploadEvent {
                         id: claim.id,
                         path: claim.path.clone(),
@@ -963,7 +1190,7 @@ async fn run_one<F>(
             };
             log::info!("#{} uploaded in {:.1?} as {landed}", claim.id, started.elapsed());
             let _ = ledger.mark_done(claim.id, None);
-            let removed = reclaim_space(&path, after_upload).await;
+            let removed = reclaim(&source, recording.is_some(), &claim, &ledger, after_upload).await;
             on_event(UploadEvent {
                 id: claim.id,
                 path: claim.path.clone(),
@@ -987,7 +1214,7 @@ async fn run_one<F>(
         Ok(UploadResult::Duplicate { url }) => {
             log::info!("#{} was already in the library ({:.1?})", claim.id, started.elapsed());
             let _ = ledger.mark_duplicate(claim.id, url.as_deref());
-            let removed = reclaim_space(&path, after_upload).await;
+            let removed = reclaim(&source, recording.is_some(), &claim, &ledger, after_upload).await;
             on_event(UploadEvent {
                 id: claim.id,
                 path: claim.path.clone(),
@@ -1264,6 +1491,12 @@ pub(crate) mod tests {
         (format!("http://{addr}"), handle)
     }
 
+    /// A Steam context for uploads that are not Steam recordings: it is never
+    /// asked anything.
+    pub(crate) fn no_steam() -> Arc<crate::steam::Steam> {
+        Arc::new(crate::steam::Steam::for_tests(None, "http://127.0.0.1:9", std::env::temp_dir()))
+    }
+
     pub(crate) struct Fixture {
         pub dir: PathBuf,
         pub ledger: Arc<Ledger>,
@@ -1314,6 +1547,7 @@ pub(crate) mod tests {
             collection: None,
             tag_ids: Vec::new(),
             watch_mode: crate::config::WatchMode::Auto,
+            steam_recordings: false,
         };
 
         let ledger = Arc::new(Ledger::open(&dir.join("l.sqlite")).unwrap());
@@ -1366,6 +1600,7 @@ pub(crate) mod tests {
             ChunkPolicy::default(),
             Arc::new(OptionsCache::new()),
             Arc::new(Mutex::new(types)),
+            crate::queue::tests::no_steam(),
         )
         .await;
     }
@@ -1954,6 +2189,7 @@ mod chunked_tests {
             // No pre-flight: the fake server counts chunk requests, and an
             // exists check it does not understand would be counted as one.
             Arc::new(Mutex::new(rules::SupportedTypes { video: vec![], image: vec![] })),
+            crate::queue::tests::no_steam(),
         )
         .await;
     }
@@ -2107,6 +2343,7 @@ mod chunked_tests {
             // No pre-flight: the fake server counts chunk requests, and an
             // exists check it does not understand would be counted as one.
             Arc::new(Mutex::new(rules::SupportedTypes { video: vec![], image: vec![] })),
+            crate::queue::tests::no_steam(),
         )
         .await;
 
@@ -2139,6 +2376,7 @@ mod chunked_tests {
             ChunkPolicy { threshold: 4096, size: 1024 },
             Arc::new(OptionsCache::new()),
             Arc::new(Mutex::new(rules::SupportedTypes { video: vec![], image: vec![] })),
+            crate::queue::tests::no_steam(),
         )
         .await;
 
@@ -2175,6 +2413,7 @@ mod chunked_tests {
             ChunkPolicy { threshold: 4096, size: 1024 },
             Arc::new(OptionsCache::new()),
             Arc::new(Mutex::new(rules::SupportedTypes { video: vec![], image: vec![] })),
+            crate::queue::tests::no_steam(),
         )
         .await;
 
@@ -2231,6 +2470,7 @@ mod routing_tests {
             collection: None,
             tag_ids: Vec::new(),
             watch_mode: crate::config::WatchMode::Auto,
+            steam_recordings: false,
         }
     }
 
@@ -2571,6 +2811,7 @@ mod sorting_tests {
             collection: None,
             tag_ids: Vec::new(),
             watch_mode: crate::config::WatchMode::Auto,
+            steam_recordings: false,
         };
         let ledger = Arc::new(Ledger::open(&dir.join("l.sqlite")).unwrap());
         ledger.observe("f1", clip.to_str().unwrap(), 4096, 0, None).unwrap();
@@ -2779,6 +3020,7 @@ mod logging_tests {
             ChunkPolicy::default(),
             Arc::new(OptionsCache::new()),
             Arc::new(Mutex::new(rules::SupportedTypes { video: vec![], image: vec![] })),
+            crate::queue::tests::no_steam(),
         )
         .await;
     }
@@ -2906,6 +3148,7 @@ mod slot_tests {
             collection: None,
             tag_ids: Vec::new(),
             watch_mode: crate::config::WatchMode::Auto,
+            steam_recordings: false,
         };
         let mut settings = Settings { folders: vec![folder], ..Settings::default() };
         settings.server_url = Some(serve(64 << 10, std::time::Duration::from_secs(4)));
@@ -2919,6 +3162,7 @@ mod slot_tests {
             options: Arc::new(OptionsCache::new()),
             // No pre-flight: this server answers uploads and nothing else.
             types: Arc::new(Mutex::new(rules::SupportedTypes { video: vec![], image: vec![] })),
+            steam: crate::queue::tests::no_steam(),
             on_event: Arc::new(|_: UploadEvent| {}),
         });
 
@@ -2968,6 +3212,7 @@ mod slot_tests {
             collection: None,
             tag_ids: Vec::new(),
             watch_mode: crate::config::WatchMode::Auto,
+            steam_recordings: false,
         };
         let mut settings = Settings { folders: vec![folder], ..Settings::default() };
         // Slow enough that the stop certainly lands mid-upload.
@@ -2983,6 +3228,7 @@ mod slot_tests {
             token: Arc::new(crate::secrets::TokenCache::holding("fsk_test")),
             options: Arc::new(OptionsCache::new()),
             types: Arc::new(Mutex::new(rules::SupportedTypes { video: vec![], image: vec![] })),
+            steam: crate::queue::tests::no_steam(),
             on_event: Arc::new(move |e: UploadEvent| {
                 sink.lock().unwrap().push((e.state, std::time::Instant::now()))
             }),
@@ -3044,5 +3290,307 @@ mod playing_tests {
     fn pausing_holds_new_work_and_trickles_what_is_already_going() {
         assert_eq!(govern(&transfers(None, WhilePlaying::Pause, None), true), (TRICKLE, true, true));
         assert_eq!(govern(&transfers(Some(1_000), WhilePlaying::Pause, None), true), (1_000, true, true));
+    }
+}
+
+#[cfg(test)]
+mod steam_tests {
+    use super::tests::read_request;
+    use super::*;
+    use crate::ledger::FileState;
+    use crate::steam::remux::{locate, FFMPEG_MISSING};
+    use crate::steam::tests::{clips, record, steam_folder, write_session, Clips};
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::path::{Path, PathBuf};
+
+    /// Answers each request in turn, and hands back what each one asked for
+    /// and sent, so a test can see the route and every field.
+    fn serve(answers: Vec<(u16, &'static str)>) -> (String, std::thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let mut seen = Vec::new();
+            for (status, body) in answers {
+                let Ok((mut stream, _)) = listener.accept() else { break };
+                let request = read_request(&mut stream).unwrap_or_default();
+                seen.push(String::from_utf8_lossy(&request).to_string());
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+            seen
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn field<'a>(body: &'a str, name: &str) -> Option<&'a str> {
+        let marker = format!("name=\"{name}\"");
+        let after = &body[body.find(&marker)? + marker.len()..];
+        after.split("\r\n").map(str::trim).find(|line| !line.is_empty())
+    }
+
+    /// The file name the upload went up as.
+    fn sent_as(body: &str) -> Option<String> {
+        let at = body.find("filename=\"")? + "filename=\"".len();
+        Some(body[at..].split('"').next()?.to_string())
+    }
+
+    struct World {
+        clips: Clips,
+        staging: PathBuf,
+        steam: Arc<crate::steam::Steam>,
+        ledger: Arc<Ledger>,
+        settings: Arc<Mutex<Settings>>,
+        events: Arc<Mutex<Vec<UploadEvent>>>,
+    }
+
+    /// A Steam folder, and a Steam install beside it that knows Counter-Strike
+    /// 2 by its manifest and one shortcut by `shortcuts.vdf`.
+    fn world(after_upload: AfterUpload, ffmpeg_path: Option<String>) -> World {
+        let clips = clips();
+        let steam_dir = clips.0.join("Steam");
+        std::fs::create_dir_all(steam_dir.join("steamapps")).unwrap();
+        std::fs::write(
+            steam_dir.join("steamapps").join("appmanifest_730.acf"),
+            "\"AppState\"\n{\n\t\"appid\"\t\t\"730\"\n\t\"name\"\t\t\"Counter-Strike™ 2\"\n}",
+        )
+        .unwrap();
+        let config = steam_dir.join("userdata").join("1").join("config");
+        std::fs::create_dir_all(&config).unwrap();
+        let mut vdf = b"\x00shortcuts\x00\x000\x00\x02appid\x00".to_vec();
+        vdf.extend_from_slice(&42u32.to_le_bytes());
+        vdf.extend_from_slice(b"\x01AppName\x00Minecraft Launcher\x00\x08\x08\x08");
+        std::fs::write(config.join("shortcuts.vdf"), vdf).unwrap();
+
+        let recordings = clips.0.join("clips");
+        std::fs::create_dir_all(&recordings).unwrap();
+        let mut folder = steam_folder(&recordings);
+        folder.after_upload = after_upload;
+        let staging = clips.0.join("staging");
+        World {
+            steam: Arc::new(crate::steam::Steam::for_tests(Some(steam_dir), "http://127.0.0.1:9", staging.clone())),
+            staging,
+            ledger: Arc::new(Ledger::open(&clips.0.join("l.sqlite")).unwrap()),
+            settings: Arc::new(Mutex::new(Settings { folders: vec![folder], ffmpeg_path, ..Settings::default() })),
+            events: Arc::new(Mutex::new(Vec::new())),
+            clips,
+        }
+    }
+
+    impl World {
+        fn recordings(&self) -> PathBuf {
+            self.clips.0.join("clips")
+        }
+
+        /// Record a session as the watcher would: settled, and in the queue.
+        fn queue(&self, session: &Path) {
+            let measured = crate::steam::measure(session).unwrap();
+            self.ledger
+                .observe("steam", &session.to_string_lossy(), measured.size as i64, measured.mtime, None)
+                .unwrap();
+        }
+
+        fn claim(&self, session: &Path) -> Claim {
+            let claims = self.ledger.claim(10, &[]).unwrap();
+            let wanted = session.to_string_lossy();
+            for other in claims.iter().filter(|c| c.path != wanted) {
+                self.ledger.release(other.id).unwrap();
+            }
+            claims.into_iter().find(|c| c.path == wanted).expect("the session is queued")
+        }
+
+        async fn send(&self, session: &Path, url: &str) {
+            let claim = self.claim(session);
+            let events = self.events.clone();
+            run_one(
+                claim,
+                url,
+                "fsk_test",
+                self.ledger.clone(),
+                self.settings.clone(),
+                Arc::new(QueueControl::new()),
+                Arc::new(move |e: UploadEvent| events.lock().unwrap().push(e)),
+                ChunkPolicy::default(),
+                Arc::new(OptionsCache::new()),
+                // No pre-flight: these servers answer uploads, and options.
+                Arc::new(Mutex::new(rules::SupportedTypes { video: vec![], image: vec![] })),
+                self.steam.clone(),
+            )
+            .await;
+        }
+
+        fn row(&self, session: &Path) -> crate::ledger::FileRow {
+            let wanted = session.to_string_lossy();
+            self.ledger.recent(50).unwrap().into_iter().find(|r| r.path == wanted).unwrap()
+        }
+
+        fn staged_left(&self) -> usize {
+            std::fs::read_dir(&self.staging).map(|d| d.count()).unwrap_or(0)
+        }
+    }
+
+    const ACCEPTED: &str = r#"{"filename":"clip.mp4","folder":"uploads"}"#;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_steam_recording_goes_up_as_one_mp4_with_its_app_id_and_a_title() {
+        let Ok(_) = locate(None) else { return eprintln!("no ffmpeg here; skipping") };
+        let w = world(AfterUpload::Keep, None);
+        let session = w.recordings().join("clip_730_20261219_201533").join("video").join("bg_730_20261219_201533");
+        record(&locate(None).unwrap(), &session, 2, "160x120");
+        w.queue(&session);
+
+        let (url, server) = serve(vec![(201, ACCEPTED)]);
+        w.send(&session, &url).await;
+        let seen = server.join().unwrap();
+
+        assert_eq!(w.row(&session).state, FileState::Done);
+        let body = &seen[0];
+        assert_eq!(seen.len(), 1, "one request: the upload");
+        assert_eq!(field(body, "steam_appid"), Some("730"));
+        assert_eq!(field(body, "title"), Some("Counter-Strike 2 2026-12-19 20:15"), "named by Steam, signs taken out");
+        assert_eq!(sent_as(body).as_deref(), Some("Counter-Strike 2 2026-12-19 20-15-33.mp4"));
+        assert_eq!(field(body, "game"), None, "the app id says which game; a name could only be refused");
+        assert!(body.contains("ftyp"), "an MP4 went up, not the segments");
+
+        assert_eq!(w.staged_left(), 0, "the MP4 is gone once it is sent");
+        assert!(session.join("session.mpd").exists(), "and Steam's folder is left as it was");
+        let done = w.events.lock().unwrap().iter().find(|e| e.state == "done").cloned().unwrap();
+        assert_eq!(done.path, session.to_string_lossy(), "reported as the recording it came from");
+    }
+
+    /// Nothing about the recording is wrong, and retrying will not find
+    /// ffmpeg either. It waits, says how to fix it, and stages nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn without_ffmpeg_a_recording_waits_and_says_what_to_do() {
+        let w = world(AfterUpload::Keep, Some("/nowhere/ffmpeg.exe".into()));
+        let session = write_session(&w.recordings(), "clip_730_20261219_201533", "bg", 2);
+        w.queue(&session);
+
+        // Nothing listens: the upload must not get as far as sending.
+        w.send(&session, "http://127.0.0.1:9").await;
+
+        let row = w.row(&session);
+        assert_eq!(row.state, FileState::Failed);
+        let reason = row.reason.unwrap();
+        assert!(reason.starts_with(FFMPEG_MISSING), "{reason}");
+        assert!(reason.contains("/nowhere/ffmpeg.exe"));
+        assert_eq!(row.attempts, 0, "not the recording's fault, so no attempt is spent");
+        assert_eq!(w.staged_left(), 0);
+        assert_eq!(w.ledger.failed_for_reason("steam", FFMPEG_MISSING).unwrap().len(), 1, "found again to release");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_recording_ffmpeg_cannot_read_fails_in_ffmpeg_s_words_and_is_not_retried() {
+        let Ok(ffmpeg) = locate(None) else { return eprintln!("no ffmpeg here; skipping") };
+        let w = world(AfterUpload::Keep, Some(ffmpeg.to_string_lossy().to_string()));
+        // Segments that are not video at all.
+        let session = write_session(&w.recordings(), "clip_730_20261219_201533", "bg", 2);
+        w.queue(&session);
+        w.send(&session, "http://127.0.0.1:9").await;
+
+        let row = w.row(&session);
+        assert_eq!(row.state, FileState::Failed);
+        assert!(row.reason.unwrap().starts_with("ffmpeg could not make an MP4"));
+        assert_eq!(w.staged_left(), 0);
+    }
+
+    /// Removing the clip when its first part lands would take the second
+    /// with it, unsent.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_clip_in_two_parts_is_removed_only_once_both_are_up() {
+        let Ok(ffmpeg) = locate(None) else { return eprintln!("no ffmpeg here; skipping") };
+        let w = world(AfterUpload::Delete, None);
+        let clip = w.recordings().join("clip_730_20261219_201533");
+        let first = clip.join("video").join("bg_730_20261219_201533");
+        let second = clip.join("video").join("bg_730_20261219_203000");
+        record(&ffmpeg, &first, 1, "160x120");
+        record(&ffmpeg, &second, 1, "160x120");
+        w.queue(&first);
+        w.queue(&second);
+
+        let (url, server) = serve(vec![(201, ACCEPTED)]);
+        w.send(&first, &url).await;
+        let seen = server.join().unwrap();
+        assert_eq!(w.row(&first).state, FileState::Done);
+        assert!(clip.exists(), "kept while part 2 is still to go");
+        assert_eq!(sent_as(&seen[0]).as_deref(), Some("Counter-Strike 2 2026-12-19 20-15-33 part1.mp4"));
+        assert_eq!(field(&seen[0], "title"), Some("Counter-Strike 2 2026-12-19 20:15 part1"));
+
+        let (url, server) = serve(vec![(201, ACCEPTED)]);
+        w.send(&second, &url).await;
+        let seen = server.join().unwrap();
+        assert_eq!(sent_as(&seen[0]).as_deref(), Some("Counter-Strike 2 2026-12-19 20-15-33 part2.mp4"));
+        assert_eq!(w.row(&second).state, FileState::Done);
+        assert!(!clip.exists(), "gone once both parts are up");
+        let done = w.events.lock().unwrap().iter().filter(|e| e.state == "done").cloned().collect::<Vec<_>>();
+        assert_eq!(done[0].removed_local, None);
+        assert_eq!(done[1].removed_local.as_deref(), Some("Clip deleted locally"));
+    }
+
+    /// A shortcut's id means nothing to SteamGridDB. Its name goes as the
+    /// game only when the library already has a game called that.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_non_steam_game_sends_no_app_id_and_its_name_only_if_the_library_has_it() {
+        let Ok(ffmpeg) = locate(None) else { return eprintln!("no ffmpeg here; skipping") };
+        let w = world(AfterUpload::Keep, None);
+        let id = crate::steam::library::shortcut_game_id(42);
+        let session = w.recordings().join(format!("clip_{id}_20261219_201533")).join("video").join("bg");
+        record(&ffmpeg, &session, 1, "160x120");
+        w.queue(&session);
+
+        let (url, server) = serve(vec![
+            (200, r#"{"games":[{"id":3,"name":"Minecraft Launcher"}]}"#),
+            (201, ACCEPTED),
+        ]);
+        w.send(&session, &url).await;
+        let seen = server.join().unwrap();
+
+        assert_eq!(seen.len(), 2, "the library's games were asked for, then the upload");
+        let body = &seen[1];
+        assert_eq!(field(body, "steam_appid"), None);
+        assert_eq!(field(body, "game"), Some("Minecraft Launcher"));
+        assert_eq!(sent_as(body).as_deref(), Some("Minecraft Launcher 2026-12-19 20-15-33.mp4"));
+        assert_eq!(w.row(&session).state, FileState::Done);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_recording_deleted_before_it_was_sent_fails_without_retrying() {
+        let w = world(AfterUpload::Keep, None);
+        let session = write_session(&w.recordings(), "clip_730_20261219_201533", "bg", 1);
+        w.queue(&session);
+        std::fs::remove_dir_all(session.parent().unwrap().parent().unwrap()).unwrap();
+        w.send(&session, "http://127.0.0.1:9").await;
+        let row = w.row(&session);
+        assert_eq!(row.state, FileState::Failed);
+        assert_eq!(row.reason.as_deref(), Some("The recording is no longer on disk."));
+    }
+
+    /// The store not answering is worth one wait, at login say. It is not
+    /// worth a clip never going up: after that it goes, named by its id.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_game_steam_cannot_name_waits_once_then_goes_by_its_id() {
+        let Ok(_) = locate(None) else { return eprintln!("no ffmpeg here; skipping") };
+        let w = world(AfterUpload::Keep, None);
+        let session = w.recordings().join("clip_1172470_20261219_201533").join("video").join("bg");
+        record(&locate(None).unwrap(), &session, 1, "160x120");
+        w.queue(&session);
+
+        w.send(&session, "http://127.0.0.1:9").await;
+        let row = w.row(&session);
+        assert_eq!(row.state, FileState::Queued);
+        assert!(row.reason.unwrap().starts_with("Could not ask Steam what app 1172470 is called"));
+        assert_eq!(w.staged_left(), 0, "nothing was made while it waited");
+
+        // Due now, its wait counted, as the backoff would leave it.
+        w.ledger.reschedule(row.id, "waiting", 0).unwrap();
+        let (url, server) = serve(vec![(201, ACCEPTED)]);
+        w.send(&session, &url).await;
+        let seen = server.join().unwrap();
+        assert_eq!(w.row(&session).state, FileState::Done);
+        assert_eq!(field(&seen[0], "steam_appid"), Some("1172470"));
+        assert_eq!(sent_as(&seen[0]).as_deref(), Some("Steam app 1172470 2026-12-19 20-15-33.mp4"));
     }
 }
