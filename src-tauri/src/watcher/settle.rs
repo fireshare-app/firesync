@@ -123,6 +123,63 @@ pub async fn wait_until_settled(path: &Path, cfg: &SettleConfig) -> Settled {
     }
 }
 
+/// How long a Steam session has to sit unchanged before it is called done.
+///
+/// Far longer than a file's few seconds. Steam writes a chunk every few
+/// seconds while it records, but nothing promises it never pauses longer —
+/// and a session cut off early would go up as a shorter video without
+/// complaint, which is the one failure this module exists to prevent. A
+/// minute's wait on a clip somebody saved minutes ago costs nothing.
+pub fn steam_session() -> SettleConfig {
+    SettleConfig {
+        poll_interval: Duration::from_secs(5),
+        stable_polls: 12,
+        max_wait: Duration::from_secs(30 * 60),
+    }
+}
+
+/// `wait_until_settled`, for a Steam session folder: done when nothing in it
+/// has been added to, grown or touched for `stable_polls` in a row. The size
+/// and time it settles at are the folder's, added up; see `steam::measure`.
+///
+/// On Windows the session's manifest is also opened with no sharing, the way a
+/// file is, since Steam holds it while it is still recording into the folder.
+pub async fn wait_until_session_settled(session: &Path, cfg: &SettleConfig) -> Settled {
+    let deadline = tokio::time::Instant::now() + cfg.max_wait;
+    let mut last: Option<crate::steam::Measure> = None;
+    let mut stable = 0u32;
+
+    loop {
+        if tokio::time::Instant::now() >= deadline {
+            return Settled::TimedOut;
+        }
+        tokio::time::sleep(cfg.poll_interval).await;
+
+        let Some(current) = crate::steam::measure(session) else {
+            return Settled::Vanished;
+        };
+
+        if Some(current) == last {
+            stable += 1;
+        } else {
+            stable = 0;
+            last = Some(current);
+        }
+
+        // Nothing in it yet is a session Steam has only just made.
+        if stable < cfg.stable_polls || current.files == 0 {
+            continue;
+        }
+
+        let manifest = session.join("session.mpd");
+        if manifest.is_file() && no_other_writer(&manifest) == Some(false) {
+            stable = 0;
+            continue;
+        }
+        return Settled::Ready { size: current.size, mtime: current.mtime };
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -218,5 +275,51 @@ mod tests {
 
         assert_eq!(settled, Settled::TimedOut);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Steam adds a chunk at a time. The session is done only once no new
+    /// one has come for a while, and it settles at everything added up.
+    #[tokio::test]
+    async fn a_steam_session_waits_until_no_chunk_has_been_added_for_a_while() {
+        let dir = std::env::temp_dir().join(format!("firesync-settle-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("init-stream0.m4s"), vec![0u8; 100]).unwrap();
+
+        let recording = {
+            let dir = dir.clone();
+            tokio::spawn(async move {
+                for n in 1..=6 {
+                    tokio::time::sleep(Duration::from_millis(70)).await;
+                    std::fs::write(dir.join(format!("chunk-stream0-{n:05}.m4s")), vec![0u8; 1000]).unwrap();
+                }
+            })
+        };
+
+        let settled = wait_until_session_settled(&dir, &fast()).await;
+        recording.await.unwrap();
+        match settled {
+            Settled::Ready { size, .. } => assert_eq!(size, 100 + 6 * 1000, "settled before the last chunk"),
+            other => panic!("expected Ready, got {other:?}"),
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_steam_session_deleted_while_waiting_has_vanished() {
+        let dir = std::env::temp_dir().join(format!("firesync-settle-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("init-stream0.m4s"), b"x").unwrap();
+        let d = dir.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let _ = std::fs::remove_dir_all(&d);
+        });
+        assert_eq!(wait_until_session_settled(&dir, &fast()).await, Settled::Vanished);
+    }
+
+    #[test]
+    fn a_steam_session_waits_a_minute_of_quiet() {
+        let cfg = steam_session();
+        assert_eq!(cfg.poll_interval * cfg.stable_polls, Duration::from_secs(60));
     }
 }

@@ -161,6 +161,12 @@ export interface WatchedFolder {
   /** The uuid of the collection every video from this folder is added to. */
   collection: string | null
   watch_mode: WatchMode
+  /**
+   * A Steam Game Recording clips folder: each clip is a folder of segments,
+   * made into an MP4 before it goes, with its game from its Steam app id.
+   * Fixed when the folder is added.
+   */
+  steam_recordings: boolean
 }
 
 /** What a folder reads file names with until somebody writes their own. */
@@ -189,6 +195,17 @@ export interface Settings {
   }
   startup: { launch_at_login: boolean; start_in_tray: boolean }
   updates: { auto_install: boolean }
+  /** Where ffmpeg is, for Steam recordings. Null: PATH, or where winget puts it. */
+  ffmpeg_path: string | null
+}
+
+/** Which ffmpeg Steam recordings would be made with. */
+export interface FfmpegStatus {
+  path: string | null
+  /** Its `-version` line, when it runs. */
+  version: string | null
+  /** What is wrong, in words, when nothing usable was found. */
+  problem: string | null
 }
 
 export const api = {
@@ -196,6 +213,8 @@ export const api = {
   connectionStatus: () => invoke<Connection | null>('connection_status'),
   disconnect: () => invoke<void>('disconnect'),
   getSettings: () => invoke<Settings>('get_settings'),
+  /** Look for ffmpeg the way an upload will, at `path` or on PATH when it is null. */
+  ffmpegStatus: (path: string | null) => invoke<FfmpegStatus>('ffmpeg_status', { path }),
   saveSettings: (settings: Settings) => invoke<void>('save_settings', { settings }),
   configLocation: () => invoke<string>('config_location'),
   setLaunchAtLogin: (enabled: boolean) => invoke<boolean>('set_launch_at_login', { enabled }),
@@ -308,6 +327,8 @@ export interface TitlePreview {
 export interface NewFolder extends FolderRules {
   path: string
   uploadExisting?: boolean
+  /** A Steam Game Recording folder. The recording folder or its `clips` folder. */
+  steamRecordings?: boolean
 }
 
 /** Pushed from Rust when the watcher settles on a file. */
@@ -330,6 +351,8 @@ export const folders = {
     invoke<void>('set_folder_after_upload', { id, afterUpload }),
   update: (id: string, rules: FolderRules) => invoke<void>('update_folder', { id, rules }),
   detectNetwork: (path: string) => invoke<boolean>('detect_network', { path }),
+  /** Steam's clips folders on this machine that have clips in them. */
+  detectSteamRecordings: () => invoke<string[]>('detect_steam_recordings'),
   /**
    * The subfolders of a folder, added or not, each with the game it would send
    * its clips as given these choices. The core does the matching, the same

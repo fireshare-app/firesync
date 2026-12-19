@@ -48,7 +48,7 @@ impl Default for SupportedTypes {
 const IN_PROGRESS_SUFFIXES: &[&str] =
     &[".tmp", ".part", ".partial", ".crdownload", ".download", ".!ut", ".temp"];
 
-fn human_size(bytes: u64) -> String {
+pub(crate) fn human_size(bytes: u64) -> String {
     const UNITS: [(&str, u64); 4] =
         [("GB", 1 << 30), ("MB", 1 << 20), ("KB", 1 << 10), ("bytes", 1)];
     for (unit, scale) in UNITS {
@@ -170,6 +170,7 @@ mod tests {
             collection: None,
             tag_ids: Vec::new(),
             watch_mode: crate::config::WatchMode::Auto,
+            steam_recordings: false,
         }
     }
 

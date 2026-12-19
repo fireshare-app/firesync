@@ -12,6 +12,7 @@ mod options;
 mod queue;
 mod releases;
 mod secrets;
+mod steam;
 mod titles;
 mod tray;
 mod updater;
@@ -91,6 +92,7 @@ pub fn run() {
             let queue_options = state.options.clone();
             let event_settings = state.settings.clone();
             let queue_types = state.types.clone();
+            let queue_steam = state.steam.clone();
 
             let notifier = notify::Notifier::new(app.handle().clone(), settings.clone());
             app.manage(notifier.clone());
@@ -122,10 +124,20 @@ pub fn run() {
                 settings,
                 types,
                 SettleConfig::default(),
+                watcher::settle::steam_session(),
                 move |decision| {
                     let _ = handle.emit("firesync://decision", decision);
                 },
             );
+
+            // What a crash or a quit mid-upload left of Steam recordings made
+            // into MP4s. Here, before the queue starts, because the queue is
+            // the only thing that stages one: nothing in there is in use yet,
+            // and a sweep running beside it could take an MP4 being sent.
+            let cleared = steam::remux::sweep(&steam::remux::staging_root());
+            if cleared > 0 {
+                log::info!("Cleared {cleared} leftover Steam recording(s) from the temp folder");
+            }
 
             // The upload queue reads the same ledger the watcher writes to, so
             // a clip settles, becomes queued, and is picked up without either
@@ -139,6 +151,7 @@ pub fn run() {
                 token: queue_token,
                 options: queue_options,
                 types: queue_types,
+                steam: queue_steam,
                 on_event: std::sync::Arc::new(move |event: queue::UploadEvent| {
                     // Only a genuinely new upload, and only when asked: a folder
                     // being re-sent turns up duplicates in bulk, and each would
@@ -246,6 +259,8 @@ pub fn run() {
             commands::log_location,
             commands::open_log_dir,
             commands::diagnostics_report,
+            commands::detect_steam_recordings,
+            commands::ffmpeg_status,
         ])
         .on_window_event(|window, event| {
             // Closing the window means "get out of my way", not "stop
@@ -292,11 +307,12 @@ fn copy_link(app: &tauri::AppHandle, link: &str) -> bool {
 /// Which upload outcomes are worth interrupting somebody for. `copied` says
 /// the link is already on the clipboard, which is worth saying.
 fn note_for(event: &queue::UploadEvent, copied: bool) -> Option<notify::Note> {
-    let name = std::path::Path::new(&event.path)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or(&event.path)
-        .to_string();
+    let path = std::path::Path::new(&event.path);
+    // A Steam recording is a session folder, named by Steam for nobody; its
+    // clip's name is the one worth reading.
+    let name = steam::display_name(path).unwrap_or_else(|| {
+        path.file_name().and_then(|n| n.to_str()).unwrap_or(&event.path).to_string()
+    });
 
     match event.state.as_str() {
         "done" => Some(notify::Note {

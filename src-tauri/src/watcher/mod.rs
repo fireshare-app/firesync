@@ -338,12 +338,18 @@ fn describe_watch_error(e: notify::Error) -> AppError {
 
 /// Consume watcher events: wait for each file to finish, apply the folder's
 /// rules, and record the verdict.
+///
+/// A Steam folder's paths are about the session folder they are in rather
+/// than about themselves: a chunk being written is that session still being
+/// recorded. So each is turned into its session first, and it is the session
+/// that is waited on, ruled on and recorded, with `steam_settle`.
 pub fn spawn_event_loop<F>(
     mut rx: tokio::sync::mpsc::UnboundedReceiver<(String, PathBuf)>,
     ledger: Arc<Ledger>,
     settings: Arc<Mutex<crate::config::Settings>>,
     types: Arc<Mutex<SupportedTypes>>,
     settle_cfg: SettleConfig,
+    steam_settle: SettleConfig,
     on_decision: F,
 ) where
     F: Fn(Decision) + Send + Sync + 'static,
@@ -354,9 +360,23 @@ pub fn spawn_event_loop<F>(
     tauri::async_runtime::spawn(async move {
         while let Some((folder_id, path)) = rx.recv().await {
             let current_types = types.lock().expect("types mutex").clone();
-            if !rules::worth_settling(&path, &current_types) {
-                continue;
-            }
+            let steam_root = settings
+                .lock()
+                .expect("settings mutex")
+                .folders
+                .iter()
+                .find(|f| f.id == folder_id && f.steam_recordings)
+                .map(|f| f.path.clone());
+            let (path, steam) = match steam_root {
+                Some(root) => match crate::steam::session_of(&root, &path) {
+                    Some(session) => (session, true),
+                    // The clip folder itself, its thumbnail, or something of
+                    // Steam's that is not a clip. Nothing to upload.
+                    None => continue,
+                },
+                None if rules::worth_settling(&path, &current_types) => (path, false),
+                None => continue,
+            };
 
             // One waiter per path. A clip being written produces events for the
             // whole time it is being written; without this each one starts its
@@ -372,10 +392,14 @@ pub fn spawn_event_loop<F>(
             let settings = settings.clone();
             let in_flight = in_flight.clone();
             let on_decision = on_decision.clone();
-            let settle_cfg = settle_cfg.clone();
+            let settle_cfg = if steam { steam_settle.clone() } else { settle_cfg.clone() };
 
             tauri::async_runtime::spawn(async move {
-                let settled = wait_until_settled(&path, &settle_cfg).await;
+                let settled = if steam {
+                    settle::wait_until_session_settled(&path, &settle_cfg).await
+                } else {
+                    wait_until_settled(&path, &settle_cfg).await
+                };
                 in_flight.lock().expect("in_flight mutex").remove(&path);
 
                 let Settled::Ready { size, mtime } = settled else {
@@ -391,7 +415,11 @@ pub fn spawn_event_loop<F>(
                     .cloned();
                 let Some(folder) = folder else { return };
 
-                let verdict = rules::evaluate(&folder, &path, size, &current_types);
+                let verdict = if folder.steam_recordings {
+                    crate::steam::evaluate(&folder, &path, size)
+                } else {
+                    rules::evaluate(&folder, &path, size, &current_types)
+                };
                 // Same identity the baseline scan used, or the two disagree.
                 let path_str = canonical(&path).to_string_lossy().to_string();
 
@@ -467,7 +495,12 @@ fn unix_secs(time: std::io::Result<std::time::SystemTime>) -> i64 {
 
 /// Every file in a folder the rules could ever accept, with its times. A
 /// folder full of `.log` noise should not produce thousands of rows.
+///
+/// For a Steam folder, every session in it, each standing for one file.
 pub fn scan_found(folder: &WatchedFolder, types: &SupportedTypes) -> Vec<Found> {
+    if folder.steam_recordings {
+        return crate::steam::scan(folder);
+    }
     let mut out = Vec::new();
     // Start canonical so every path below is too, matching what the watcher
     // records for the same file.
@@ -552,6 +585,7 @@ mod tests {
             collection: None,
             tag_ids: Vec::new(),
             watch_mode: crate::config::WatchMode::Auto,
+            steam_recordings: false,
         };
 
         let types = SupportedTypes::default();
@@ -581,6 +615,11 @@ mod tests {
             SettleConfig {
                 poll_interval: Duration::from_millis(60),
                 stable_polls: 3,
+                max_wait: Duration::from_secs(15),
+            },
+            SettleConfig {
+                poll_interval: Duration::from_millis(60),
+                stable_polls: 4,
                 max_wait: Duration::from_secs(15),
             },
             move |d| sink.lock().unwrap().push(d),
@@ -711,6 +750,7 @@ mod tests {
             collection: None,
             tag_ids: Vec::new(),
             watch_mode: crate::config::WatchMode::Auto,
+            steam_recordings: false,
         };
         let present = scan_existing(&folder, &SupportedTypes::default());
         reopened.record_baseline(&folder.id, &present, None).unwrap();
@@ -726,5 +766,71 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&h.dir);
+    }
+}
+
+#[cfg(test)]
+mod steam_tests {
+    use super::*;
+    use crate::config::Settings;
+    use crate::steam::tests::{clips, steam_folder};
+
+    /// Steam saving a clip, as the watcher hears it: a folder, then a session
+    /// in it, then chunk after chunk. One decision comes of it, about the
+    /// session, once the last chunk is in.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_clip_steam_is_still_saving_is_decided_on_once_as_its_session() {
+        let c = clips();
+        let folder = steam_folder(&c.0);
+        let ledger = Arc::new(Ledger::open(&c.0.join("ledger.sqlite")).unwrap());
+        let settings = Arc::new(Mutex::new(Settings { folders: vec![folder.clone()], ..Settings::default() }));
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut watchers = Watchers::with_debounce(tx, Duration::from_millis(100));
+        assert!(watchers.sync(&[folder]).problems.is_empty());
+
+        let decisions = Arc::new(Mutex::new(Vec::<Decision>::new()));
+        let sink = decisions.clone();
+        let quick = SettleConfig {
+            poll_interval: Duration::from_millis(60),
+            stable_polls: 3,
+            max_wait: Duration::from_secs(15),
+        };
+        let steam_quick = SettleConfig { stable_polls: 6, ..quick.clone() };
+        spawn_event_loop(
+            rx,
+            ledger.clone(),
+            settings,
+            Arc::new(Mutex::new(SupportedTypes::default())),
+            quick,
+            steam_quick,
+            move |d| sink.lock().unwrap().push(d),
+        );
+
+        let session = c.0.join("clip_730_20261219_201533").join("video").join("bg_730_20261219_201533");
+        std::fs::create_dir_all(&session).unwrap();
+        std::fs::write(session.join("session.mpd"), b"<MPD/>").unwrap();
+        for stream in 0..2 {
+            std::fs::write(session.join(format!("init-stream{stream}.m4s")), vec![0u8; 500]).unwrap();
+        }
+        for n in 1..=8 {
+            tokio::time::sleep(Duration::from_millis(90)).await;
+            for stream in 0..2 {
+                std::fs::write(session.join(format!("chunk-stream{stream}-{n:05}.m4s")), vec![0u8; 1000]).unwrap();
+            }
+            assert!(decisions.lock().unwrap().is_empty(), "decided while chunk {n} was being written");
+        }
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while decisions.lock().unwrap().is_empty() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(600)).await;
+
+        let decided = decisions.lock().unwrap().clone();
+        assert_eq!(decided.len(), 1, "one decision for the whole session: {decided:?}");
+        assert_eq!(decided[0].outcome, "queued");
+        assert_eq!(decided[0].path, canonical(&session).to_string_lossy());
+        assert_eq!(decided[0].size, 6 + 2 * 500 + 2 * 8 * 1000, "everything Steam wrote, added up");
+        assert_eq!(ledger.recent(10).unwrap().len(), 1, "and one row");
     }
 }

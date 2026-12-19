@@ -762,6 +762,45 @@ impl Ledger {
         )
         .map_err(db_err)
     }
+
+    /// The state of one path in a folder, or None when it has no row.
+    ///
+    /// For a Steam clip, whose folder may only be removed once every one of
+    /// its sessions is on the server: removing it after the first would take
+    /// the second with it before it was sent.
+    pub fn state_of(&self, folder_id: &str, path: &str) -> Result<Option<FileState>> {
+        let conn = self.lock();
+        conn.query_row(
+            "SELECT state FROM files WHERE folder_id = ?1 AND path = ?2",
+            params![folder_id, path],
+            |r| r.get::<_, String>(0),
+        )
+        .optional()
+        .map(|s| s.map(|s| FileState::from_str(&s)))
+        .map_err(db_err)
+    }
+}
+
+#[cfg(test)]
+mod state_tests {
+    use super::*;
+
+    #[test]
+    fn one_path_s_state_is_read_back_and_an_unknown_path_has_none() {
+        let dir = std::env::temp_dir().join(format!("firesync-state-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let l = Ledger::open(&dir.join("l.sqlite")).unwrap();
+        l.observe("f1", "/rec/clip/video/s1", 10, 1, None).unwrap();
+        let claim = l.claim(1, &[]).unwrap().pop().unwrap();
+        l.mark_done(claim.id, None).unwrap();
+        l.observe("f1", "/rec/clip/video/s2", 10, 1, None).unwrap();
+
+        assert_eq!(l.state_of("f1", "/rec/clip/video/s1").unwrap(), Some(FileState::Done));
+        assert_eq!(l.state_of("f1", "/rec/clip/video/s2").unwrap(), Some(FileState::Queued));
+        assert_eq!(l.state_of("f1", "/rec/clip/video/s3").unwrap(), None);
+        assert_eq!(l.state_of("f2", "/rec/clip/video/s1").unwrap(), None, "another folder's");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 impl Ledger {
