@@ -3,6 +3,7 @@ import { open } from '@tauri-apps/plugin-dialog'
 import { Select } from '../components/Select'
 import { TagPicker } from '../components/TagPicker'
 import {
+  api,
   asAppError,
   DEFAULT_FILE_NAME_PATTERN,
   folders as foldersApi,
@@ -76,6 +77,11 @@ export function FolderDialog({ folder, onClose, onSaved }: Props) {
   const listStatus = pickerStatus(fresh)
 
   const [path, setPath] = useState(folder?.path ?? '')
+  // Fixed once added, like the path: its history in the ledger is of
+  // recordings, not files.
+  const [steam, setSteam] = useState(folder?.steam_recordings ?? false)
+  const [steamFound, setSteamFound] = useState<string[]>([])
+  const [ffmpegProblem, setFfmpegProblem] = useState<string | null>(null)
   const [subfolders, setSubfolders] = useState(folder?.include_subfolders ?? false)
   const [perGame, setPerGame] = useState(folder?.game_from_subfolder ?? false)
   const [perName, setPerName] = useState(
@@ -121,7 +127,9 @@ export function FolderDialog({ folder, onClose, onSaved }: Props) {
   // Rendered by the core, the way an upload will be, so the two cannot
   // disagree. Settled typing only.
   useEffect(() => {
-    if (!template.trim()) {
+    // A Steam clip is titled from its clip's name, which the preview, made
+    // from a folder's newest file, has no way to show.
+    if (!template.trim() || steam) {
       setPreview(null)
       return
     }
@@ -141,7 +149,7 @@ export function FolderDialog({ folder, onClose, onSaved }: Props) {
         .catch(() => setPreview(null))
     }, 250)
     return () => clearTimeout(t)
-  }, [template, path, game, subfolders, perGame, choices, perName, pattern])
+  }, [template, path, game, subfolders, perGame, choices, perName, pattern, steam])
 
   // What each subfolder would send its clips as, from the core, which does
   // the same matching for uploads — so what this shows is what saving means.
@@ -185,6 +193,42 @@ export function FolderDialog({ folder, onClose, onSaved }: Props) {
     }
   }, [perName, path, subfolders, pattern, choices, fetchedAt])
 
+  // Where Steam keeps its clips on this machine, to choose from rather than
+  // browse for. Only asked while adding: a folder being edited has its path.
+  useEffect(() => {
+    if (!steam || editing) return
+    let live = true
+    foldersApi
+      .detectSteamRecordings()
+      .then((found) => {
+        if (!live) return
+        setSteamFound(found)
+        setPath((current) => current || found[0] || '')
+      })
+      .catch(() => live && setSteamFound([]))
+    return () => {
+      live = false
+    }
+  }, [steam, editing])
+
+  // Whether there is an ffmpeg to make the recordings into MP4s with, looked
+  // for the way an upload will look, so the warning here is the one it gets.
+  useEffect(() => {
+    if (!steam) {
+      setFfmpegProblem(null)
+      return
+    }
+    let live = true
+    api
+      .getSettings()
+      .then((s) => api.ffmpegStatus(s.ffmpeg_path))
+      .then((status) => live && setFfmpegProblem(status.problem))
+      .catch(() => live && setFfmpegProblem(null))
+    return () => {
+      live = false
+    }
+  }, [steam])
+
   /** One way of reading names at a time: a subfolder's, or a file's. */
   function readNamesFrom(from: 'subfolder' | 'file', on: boolean) {
     setPerGame(from === 'subfolder' && on)
@@ -192,7 +236,9 @@ export function FolderDialog({ folder, onClose, onSaved }: Props) {
   }
 
   // The rows of the games-by-name list, whichever kind of name it is.
-  const byName = perGame || perName
+  const byName = (perGame || perName) && !steam
+  // Whether each clip brings its own game, by name or by Steam app.
+  const perClipGame = byName || steam
   const nameRows = perGame ? gameFolders : (found?.names ?? [])
   const patternProblem = perName ? (found?.problem ?? null) : null
   /** Record what a subfolder's row was set to. "Match by name" is no record. */
@@ -300,16 +346,16 @@ export function FolderDialog({ folder, onClose, onSaved }: Props) {
       ...(images ? (['image'] as MediaKind[]) : []),
     ]
     const rules = {
-      includeSubfolders: subfolders || perGame,
-      media,
+      includeSubfolders: subfolders || perGame || steam,
+      media: steam ? (['video'] as MediaKind[]) : media,
       destFolder: dest.trim() || null,
-      game: game.trim() || null,
+      game: steam ? null : game.trim() || null,
       minSizeBytes: parseLimit(minMb, MB),
       maxSizeBytes: parseLimit(maxGb, GB),
       afterUpload: after,
       autoSortByGame: autoSort,
-      gameFromSubfolder: perGame,
-      gameFromFileName: perName,
+      gameFromSubfolder: perGame && !steam,
+      gameFromFileName: perName && !steam,
       fileNamePattern:
         pattern.trim() && pattern.trim() !== DEFAULT_FILE_NAME_PATTERN ? pattern.trim() : null,
       // Kept even when the mode is off, so turning it back on finds them.
@@ -324,7 +370,7 @@ export function FolderDialog({ folder, onClose, onSaved }: Props) {
       if (folder) {
         await foldersApi.update(folder.id, rules)
       } else {
-        await foldersApi.add({ path: path.trim(), ...rules, uploadExisting })
+        await foldersApi.add({ path: path.trim(), ...rules, uploadExisting, steamRecordings: steam })
       }
       onSaved()
       onClose()
@@ -351,6 +397,31 @@ export function FolderDialog({ folder, onClose, onSaved }: Props) {
 
         <div className="modal__body">
           <div className="field">
+            {editing ? (
+              steam && <p className="field__fixed">Steam Game Recording</p>
+            ) : (
+              <label className="inline-check" htmlFor="fd-steam">
+                <input
+                  id="fd-steam"
+                  type="checkbox"
+                  checked={steam}
+                  onChange={(e) => setSteam(e.target.checked)}
+                />
+                Steam Game Recording clips
+              </label>
+            )}
+            {steam && !editing && (
+              <span className="field__hint">
+                Steam keeps each clip as a folder of video pieces only it can play. Firesync puts each
+                one back together into an MP4 with ffmpeg, without re-encoding, and Fireshare finds
+                its game from its Steam app. Choose Steam&rsquo;s recording folder, or the clips
+                folder inside it.
+              </span>
+            )}
+            {steam && ffmpegProblem && <span className="field__warn">{ffmpegProblem}</span>}
+          </div>
+
+          <div className="field">
             <label className="field__label" htmlFor="fd-path">
               Folder on this machine
             </label>
@@ -362,7 +433,7 @@ export function FolderDialog({ folder, onClose, onSaved }: Props) {
                   id="fd-path"
                   type="text"
                   className="addbar__input mono"
-                  placeholder="C:\Users\you\Games\clips"
+                  placeholder={steam ? 'E:\\SteamRecordings' : 'C:\\Users\\you\\Games\\clips'}
                   spellCheck={false}
                   autoFocus
                   value={path}
@@ -373,58 +444,82 @@ export function FolderDialog({ folder, onClose, onSaved }: Props) {
                 </button>
               </div>
             )}
+            {steam && !editing && steamFound.length > 0 && (
+              <div className="tokens">
+                {steamFound.map((found) => (
+                  <button
+                    key={found}
+                    type="button"
+                    className={`token mono ${found === path ? 'token--on' : ''}`}
+                    onClick={() => setPath(found)}
+                  >
+                    {found}
+                  </button>
+                ))}
+              </div>
+            )}
+            {steam && !editing && steamFound.length === 0 && (
+              <span className="field__hint">
+                No clips found where Steam usually keeps them. Browse to the folder Steam records to,
+                as set in Steam&rsquo;s Game Recording settings.
+              </span>
+            )}
             {editing && (
               <span className="field__hint">
                 The path is the folder's identity — every file it has seen is recorded against it.
                 Watching somewhere else means adding a folder.
               </span>
             )}
-            <label className="inline-check" htmlFor="fd-sub">
-              <input
-                id="fd-sub"
-                type="checkbox"
-                checked={subfolders || perGame}
-                disabled={perGame}
-                onChange={(e) => setSubfolders(e.target.checked)}
-              />
-              Watch subfolders too
-            </label>
-            <label className="inline-check" htmlFor="fd-pergame">
-              <input
-                id="fd-pergame"
-                type="checkbox"
-                checked={perGame}
-                onChange={(e) => readNamesFrom('subfolder', e.target.checked)}
-              />
-              Each subfolder is a game
-            </label>
-            {perGame && (
-              <span className="field__hint">
-                For a recorder that keeps a folder per game, such as Segra or ShadowPlay. Each clip
-                is tagged with the game named like the folder it&rsquo;s in, and a game you play for
-                the first time needs nothing added here. Choose the game yourself for any folder
-                that&rsquo;s spelled differently, below.
-              </span>
-            )}
-            <label className="inline-check" htmlFor="fd-pername">
-              <input
-                id="fd-pername"
-                type="checkbox"
-                checked={perName}
-                onChange={(e) => readNamesFrom('file', e.target.checked)}
-              />
-              Each file&rsquo;s name says its game
-            </label>
-            {perName && (
-              <span className="field__hint">
-                For a recorder that keeps every game&rsquo;s clips together and names each one after
-                its game. Say where the game is in the name, below, and each clip is tagged with the
-                game it names.
-              </span>
+            {!steam && (
+              <>
+                <label className="inline-check" htmlFor="fd-sub">
+                  <input
+                    id="fd-sub"
+                    type="checkbox"
+                    checked={subfolders || perGame}
+                    disabled={perGame}
+                    onChange={(e) => setSubfolders(e.target.checked)}
+                  />
+                  Watch subfolders too
+                </label>
+                <label className="inline-check" htmlFor="fd-pergame">
+                  <input
+                    id="fd-pergame"
+                    type="checkbox"
+                    checked={perGame}
+                    onChange={(e) => readNamesFrom('subfolder', e.target.checked)}
+                  />
+                  Each subfolder is a game
+                </label>
+                {perGame && (
+                  <span className="field__hint">
+                    For a recorder that keeps a folder per game, such as Segra or ShadowPlay. Each clip
+                    is tagged with the game named like the folder it&rsquo;s in, and a game you play for
+                    the first time needs nothing added here. Choose the game yourself for any folder
+                    that&rsquo;s spelled differently, below.
+                  </span>
+                )}
+                <label className="inline-check" htmlFor="fd-pername">
+                  <input
+                    id="fd-pername"
+                    type="checkbox"
+                    checked={perName}
+                    onChange={(e) => readNamesFrom('file', e.target.checked)}
+                  />
+                  Each file&rsquo;s name says its game
+                </label>
+                {perName && (
+                  <span className="field__hint">
+                    For a recorder that keeps every game&rsquo;s clips together and names each one after
+                    its game. Say where the game is in the name, below, and each clip is tagged with the
+                    game it names.
+                  </span>
+                )}
+              </>
             )}
           </div>
 
-          {perName && (
+          {perName && !steam && (
             <div className="field">
               <label className="field__label" htmlFor="fd-pattern">
                 File names look like
@@ -481,7 +576,7 @@ export function FolderDialog({ folder, onClose, onSaved }: Props) {
               <label className="field__label" htmlFor="fd-dest">
                 Fireshare folder
               </label>
-              {autoSort && byName ? (
+              {autoSort && perClipGame ? (
                 <p className="field__fixed">By game</p>
               ) : autoSort ? (
                 <p className="field__fixed mono">
@@ -501,7 +596,7 @@ export function FolderDialog({ folder, onClose, onSaved }: Props) {
                 />
               )}
               <span className="field__hint">
-                {autoSort && byName
+                {autoSort && perClipGame
                   ? `Each clip goes to the folder Fireshare keeps for its game. One whose game has no folder of its own goes to ${dest.trim() || options?.default_folder || 'uploads'}.`
                   : autoSort
                     ? sortedInto
@@ -515,9 +610,18 @@ export function FolderDialog({ folder, onClose, onSaved }: Props) {
 
             <div className="field">
               <label className="field__label" htmlFor="fd-game">
-                Game {!byName && <span className="field__optional">(optional)</span>}
+                Game {!perClipGame && <span className="field__optional">(optional)</span>}
               </label>
-              {byName ? (
+              {steam ? (
+                <>
+                  <p className="field__fixed">From each clip&rsquo;s Steam app</p>
+                  <span className="field__hint">
+                    Fireshare looks the app up on SteamGridDB and adds the game if your library
+                    doesn&rsquo;t have it yet. That needs a SteamGridDB key in Fireshare&rsquo;s
+                    settings.
+                  </span>
+                </>
+              ) : byName ? (
                 <>
                   <p className="field__fixed">
                     {perGame ? 'From each subfolder’s name' : 'From each file’s name'}
@@ -648,7 +752,7 @@ export function FolderDialog({ folder, onClose, onSaved }: Props) {
               ref={titleRef}
               type="text"
               className="mono"
-              placeholder="Use the file name"
+              placeholder={steam ? '{game} {date} {time}' : 'Use the file name'}
               spellCheck={false}
               value={template}
               onChange={(e) => setTemplate(e.target.value)}
@@ -668,9 +772,11 @@ export function FolderDialog({ folder, onClose, onSaved }: Props) {
               </span>
             ) : null}
             <span className="field__hint">
-              {template.trim()
-                ? 'Date and time are when the recording finished, in your time zone. A token with nothing to fill it is dropped along with its separator.'
-                : 'Leave it empty and Fireshare titles each upload by its file name.'}
+              {steam
+                ? 'Date and time are when Steam says the clip was recorded. Leave it empty for the game and that time; a clip recorded in two goes gets part1 and part2.'
+                : template.trim()
+                  ? 'Date and time are when the recording finished, in your time zone. A token with nothing to fill it is dropped along with its separator.'
+                  : 'Leave it empty and Fireshare titles each upload by its file name.'}
             </span>
           </div>
 
@@ -747,43 +853,45 @@ export function FolderDialog({ folder, onClose, onSaved }: Props) {
             )}
           </div>
 
-          <div className="field">
-            <span className="field__label">What to pick up</span>
-            <div className="row2">
-              <label className={`choice ${video ? 'choice--on' : ''}`} htmlFor="fd-video">
-                <input
-                  id="fd-video"
-                  type="checkbox"
-                  checked={video}
-                  onChange={(e) => setVideo(e.target.checked)}
-                />
-                <span>
-                  <span className="choice__name">Videos</span>
-                  <span className="choice__types mono">mp4 · m4v · mov · webm</span>
+          {!steam && (
+            <div className="field">
+              <span className="field__label">What to pick up</span>
+              <div className="row2">
+                <label className={`choice ${video ? 'choice--on' : ''}`} htmlFor="fd-video">
+                  <input
+                    id="fd-video"
+                    type="checkbox"
+                    checked={video}
+                    onChange={(e) => setVideo(e.target.checked)}
+                  />
+                  <span>
+                    <span className="choice__name">Videos</span>
+                    <span className="choice__types mono">mp4 · m4v · mov · webm</span>
+                  </span>
+                </label>
+                <label className={`choice ${images ? 'choice--on' : ''}`} htmlFor="fd-images">
+                  <input
+                    id="fd-images"
+                    type="checkbox"
+                    checked={images}
+                    onChange={(e) => setImages(e.target.checked)}
+                  />
+                  <span>
+                    <span className="choice__name">Images</span>
+                    <span className="choice__types mono">png · jpg · jpeg · webp · gif</span>
+                  </span>
+                </label>
+              </div>
+              {!video && !images && (
+                <span className="field__warn">Pick at least one, or nothing will ever upload.</span>
+              )}
+              {imagesUnavailable && (
+                <span className="field__warn">
+                  This instance has no image directory configured, so images will be refused.
                 </span>
-              </label>
-              <label className={`choice ${images ? 'choice--on' : ''}`} htmlFor="fd-images">
-                <input
-                  id="fd-images"
-                  type="checkbox"
-                  checked={images}
-                  onChange={(e) => setImages(e.target.checked)}
-                />
-                <span>
-                  <span className="choice__name">Images</span>
-                  <span className="choice__types mono">png · jpg · jpeg · webp · gif</span>
-                </span>
-              </label>
+              )}
             </div>
-            {!video && !images && (
-              <span className="field__warn">Pick at least one, or nothing will ever upload.</span>
-            )}
-            {imagesUnavailable && (
-              <span className="field__warn">
-                This instance has no image directory configured, so images will be refused.
-              </span>
-            )}
-          </div>
+          )}
 
           <div className="field">
             <span className="field__label">Size limits</span>
@@ -835,7 +943,9 @@ export function FolderDialog({ folder, onClose, onSaved }: Props) {
             />
             {after !== 'keep' && (
               <span className="field__hint">
-                Only once Fireshare confirms it has the file. Nothing is removed after a failure.
+                {steam
+                  ? 'The whole clip, once Fireshare confirms it has every part of it. Nothing is removed after a failure.'
+                  : 'Only once Fireshare confirms it has the file. Nothing is removed after a failure.'}
               </span>
             )}
           </div>
@@ -888,7 +998,10 @@ export function FolderDialog({ folder, onClose, onSaved }: Props) {
             type="submit"
             className="btn btn--primary"
             disabled={
-              busy || (!editing && !path.trim()) || (!video && !images) || Boolean(patternProblem)
+              busy ||
+              (!editing && !path.trim()) ||
+              (!steam && !video && !images) ||
+              Boolean(patternProblem && !steam)
             }
           >
             {busy ? 'Saving…' : editing ? 'Save changes' : 'Start watching'}

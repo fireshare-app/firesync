@@ -246,7 +246,11 @@ export function Folders({ onChanged }: Props) {
 
               <div className="chips chips--tight">
                 {folder.dest_folder && <span className="tag mono">{folder.dest_folder}</span>}
-                {folder.game_from_subfolder || folder.game_from_file_name ? (
+                {folder.steam_recordings ? (
+                  <span className="tag tag--game" title="Each clip is made into an MP4, and its game found from its Steam app">
+                    Steam Game Recording
+                  </span>
+                ) : folder.game_from_subfolder || folder.game_from_file_name ? (
                   <span className="tag tag--game">{gamesChip(folder)}</span>
                 ) : (
                   folder.game && <span className="tag tag--game">{folder.game}</span>
@@ -264,7 +268,7 @@ export function Folders({ onChanged }: Props) {
                       : 'Video only'}
                 </span>
                 {sizeRule(folder) && <span className="tag">{sizeRule(folder)}</span>}
-                {folder.include_subfolders && !folder.game_from_subfolder && (
+                {folder.include_subfolders && !folder.game_from_subfolder && !folder.steam_recordings && (
                   <span className="tag">Subfolders</span>
                 )}
                 {folder.scannedEvery && (

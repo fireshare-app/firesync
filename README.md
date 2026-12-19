@@ -72,6 +72,18 @@ turn on **Each file's name says its game** and say where in the name it is. `{ga
 name is matched against your library the way a subfolder's is, and a file named some other way goes
 up without a game.
 
+If you record with **Steam Game Recording**, tick **Steam Game Recording clips** when you add the
+folder. Firesync offers the folders Steam has recorded clips to on this machine, or you can choose
+the recording folder you set in Steam (or the `clips` folder inside it). Steam keeps each clip as a
+folder of video pieces that only Steam can play, so once a clip has gone a minute without changing,
+Firesync puts it back together into one MP4 with ffmpeg, copying rather than re-encoding, uploads
+it, and deletes the MP4. A clip recorded across a game restart goes up as two videos, `part1` and
+`part2`. Each clip's Steam app id is sent to Fireshare, which finds the game on SteamGridDB and adds
+it to your library if it is not there yet; that needs a SteamGridDB key in Fireshare's settings, and
+a Fireshare that accepts `steam_appid` on upload tokens. The title is the game's name as Steam knows
+it and when the clip was recorded. Firesync uses the ffmpeg on your PATH (`winget install
+Gyan.FFmpeg`), or the one you point it at in Settings.
+
 ![The folder settings, showing the game, a title template with its preview, and tags](docs/screenshots/folder-rules.png)
 
 > **Files already in the folder are left alone.** When you add a folder, whatever is in it is
@@ -143,6 +155,7 @@ not masked, are one button away in the same place.
 
 - A **Fireshare instance** you can reach, with upload tokens enabled.
 - **Windows 10/11**, or a Linux desktop with GTK 3 and WebKitGTK.
+- **ffmpeg**, only for Steam Game Recording clips.
 
 Closing the window does not close Firesync, and costs nothing: the window is thrown away entirely,
 and only the small background part that watches folders and uploads keeps running.
@@ -173,6 +186,7 @@ src-tauri/src/     the Rust core — owns all state, outlives the window
   api/             the Fireshare upload-token API
   queue/           the upload queue, its rules and its retry policy
   ledger/          every file ever seen, in SQLite
+  steam/           Steam Game Recording: clip folders, game names, ffmpeg
   config.rs        settings and per-folder rules, on disk
   secrets.rs       the upload token, in the OS keychain
   commands.rs      what the webview may call

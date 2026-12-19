@@ -22,7 +22,7 @@ import {
 } from '../components/Icons'
 import { Menu, type MenuItem } from '../components/Menu'
 import { Select } from '../components/Select'
-import { humanRate } from '../lib/format'
+import { displayName, humanRate } from '../lib/format'
 import {
   activity as activityApi,
   asAppError,
@@ -416,7 +416,7 @@ export function Activity() {
             <div key={r.id} className={`arow arow--${state}`}>
               <span className={`arow__icon arow__icon--${state}`}>{iconFor(r.state, inFlight)}</span>
               <span className="mono arow__name" title={r.path}>
-                {basename(r.path)}
+                {displayName(r.path)}
               </span>
               {folderName(r.folderId) && (
                 <span className="arow__folder">{folderName(r.folderId)}</span>

@@ -4,6 +4,7 @@ import { listen } from '@tauri-apps/api/event'
 import { writeText } from '@tauri-apps/plugin-clipboard-manager'
 import { openUrl } from '@tauri-apps/plugin-opener'
 import logo from '../assets/logo.png'
+import { displayName } from '../lib/format'
 import {
   CheckIcon,
   ExternalLinkIcon,
@@ -74,7 +75,7 @@ export function TrayPanel() {
     const stop = listen<UploadEvent>('firesync://upload', (event) => {
       const { state, sent, size, path } = event.payload
       if (state === 'uploading' && size > 0) {
-        setSending({ fraction: sent / size, name: path.split(/[\\/]/).pop() ?? '' })
+        setSending({ fraction: sent / size, name: displayName(path) })
       } else {
         setSending(null)
         // A finished upload belongs at the top of Recent straight away.

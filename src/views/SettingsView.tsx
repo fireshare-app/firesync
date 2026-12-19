@@ -8,6 +8,7 @@ import {
   notifications as notificationsApi,
   updates,
   type Connection,
+  type FfmpegStatus,
   type Settings,
   type UpdateInfo,
 } from '../lib/ipc'
@@ -93,6 +94,65 @@ function whilePlayingHint(t: Settings['transfers']) {
 
 /** Nothing about the person goes in the URL; the report is pasted in by hand. */
 const ISSUES_URL = 'https://github.com/fireshare-app/firesync/issues/new'
+
+/**
+ * Where ffmpeg is, for Steam recordings. Checked as it is typed, the way an
+ * upload will look for it, and saved when the field is left: a path saved a
+ * keystroke at a time would release waiting recordings onto half a path.
+ */
+function FfmpegSetting({ saved, onSave }: { saved: string | null; onSave: (path: string | null) => void }) {
+  const [draft, setDraft] = useState(saved ?? '')
+  const [status, setStatus] = useState<FfmpegStatus | null>(null)
+
+  useEffect(() => setDraft(saved ?? ''), [saved])
+
+  useEffect(() => {
+    let live = true
+    const t = setTimeout(() => {
+      api
+        .ffmpegStatus(draft.trim() || null)
+        .then((s) => live && setStatus(s))
+        .catch(() => live && setStatus(null))
+    }, 300)
+    return () => {
+      live = false
+      clearTimeout(t)
+    }
+  }, [draft])
+
+  function commit() {
+    const next = draft.trim() || null
+    if (next !== (saved ?? null)) onSave(next)
+  }
+
+  return (
+    <div className="setting">
+      <label className="setting__text" htmlFor="s-ffmpeg">
+        <span className="setting__label">ffmpeg</span>
+        <span className="setting__hint">
+          {status?.problem
+            ? status.problem
+            : status?.version
+              ? `${status.version}${draft.trim() ? '' : ` · found at ${status.path}`}`
+              : 'Turns Steam Game Recording clips into MP4s. Leave empty to use the one on PATH.'}
+        </span>
+      </label>
+      <div className="setting__control">
+        <input
+          id="s-ffmpeg"
+          type="text"
+          className="mono"
+          placeholder="On PATH"
+          spellCheck={false}
+          value={draft}
+          onChange={(e) => setDraft(e.target.value)}
+          onBlur={commit}
+          onKeyDown={(e) => e.key === 'Enter' && commit()}
+        />
+      </div>
+    </div>
+  )
+}
 
 interface Props {
   connection: Connection
@@ -436,6 +496,16 @@ export function SettingsView({ connection, onDisconnected }: Props) {
           </div>
         </div>
       </section>
+
+      {settings.folders.some((f) => f.steam_recordings) && (
+        <section className="panel">
+          <h2 className="panel__title">Steam Game Recording</h2>
+          <FfmpegSetting
+            saved={settings.ffmpeg_path}
+            onSave={(path) => patch({ ...settings, ffmpeg_path: path })}
+          />
+        </section>
+      )}
 
       <section className="panel">
         <h2 className="panel__title">Startup</h2>
