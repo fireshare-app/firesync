@@ -105,6 +105,7 @@ export function FolderDialog({ folder, onClose, onSaved }: Props) {
   const [tagIds, setTagIds] = useState<number[]>(folder?.tag_ids ?? [])
   const [collection, setCollection] = useState(folder?.collection ?? '')
   const [watchMode, setWatchMode] = useState<WatchMode>(folder?.watch_mode ?? 'auto')
+  const [manual, setManual] = useState(folder?.manual_upload ?? false)
   const [network, setNetwork] = useState(folder?.network ?? false)
   const titleRef = useRef<HTMLInputElement>(null)
   const [busy, setBusy] = useState(false)
@@ -318,6 +319,7 @@ export function FolderDialog({ folder, onClose, onSaved }: Props) {
       tagIds,
       collection: collection || null,
       watchMode,
+      manualUpload: manual,
     }
 
     try {
@@ -452,6 +454,28 @@ export function FolderDialog({ folder, onClose, onSaved }: Props) {
               )}
             </div>
           )}
+
+          <div className="field">
+            <label className="field__label" htmlFor="fd-when">
+              Uploading new files
+            </label>
+            <Select
+              id="fd-when"
+              value={manual ? 'manual' : 'auto'}
+              options={[
+                { value: 'auto', label: 'As they arrive' },
+                { value: 'manual', label: 'When I say so' },
+              ]}
+              onChange={(v) => setManual(v === 'manual')}
+            />
+            <span className="field__hint">
+              {manual
+                ? 'New files wait on the folder’s card until you upload them, which leaves time to rename or delete them first.'
+                : folder?.manual_upload && folder.held > 0
+                  ? 'New files upload on their own. The ones already waiting still wait for you.'
+                  : 'New files upload on their own once the recording has finished.'}
+            </span>
+          </div>
 
           <div className="field">
             <label className="field__label" htmlFor="fd-watch">
@@ -854,7 +878,9 @@ export function FolderDialog({ folder, onClose, onSaved }: Props) {
                 <span>
                   <span className="choice__name">Leave them alone</span>
                   <span className="choice__types">
-                    Only files added from now on upload. You can send these later.
+                    {manual
+                      ? 'You can send any of them later.'
+                      : 'Only files added from now on upload. You can send these later.'}
                   </span>
                 </span>
               </label>

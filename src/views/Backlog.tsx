@@ -43,13 +43,16 @@ export function Backlog({ folder, onClose, onQueued }: Props) {
         setFiles(rows)
         // Everything the rules would accept starts selected: the common case is
         // "send what you can", and unticking a few beats ticking two hundred.
-        setChosen(new Set(rows.filter((r) => !r.excluded).map((r) => r.path)))
+        // In a folder uploaded by hand, that is what has arrived and is waiting;
+        // the years of clips it was added with stay unticked beside it.
+        const starts = (r: BacklogFile) => !r.excluded && (Boolean(r.held) || !folder.manual_upload)
+        setChosen(new Set(rows.filter(starts).map((r) => r.path)))
       })
       .catch((e) => live && setError(asAppError(e).message))
     return () => {
       live = false
     }
-  }, [folder.id])
+  }, [folder.id, folder.manual_upload])
 
   // Asked for separately, because it is the slow part — every file is hashed
   // and every hash is a round trip. The list is usable while this fills in.
@@ -91,10 +94,10 @@ export function Backlog({ folder, onClose, onQueued }: Props) {
     const present = all.filter((f) => !f.held)
     if (!held.length || !present.length) return [[null, all]]
     return [
-      ['Held for review', held],
+      [folder.manual_upload ? 'Waiting for you' : 'Held for review', held],
       ['Here when the folder was added', present],
     ]
-  }, [files])
+  }, [files, folder.manual_upload])
 
   const totalBytes = useMemo(
     () => (files ?? []).filter((f) => chosen.has(f.path)).reduce((n, f) => n + f.size, 0),
@@ -126,12 +129,16 @@ export function Backlog({ folder, onClose, onQueued }: Props) {
 
   const allSelected = selectable.length > 0 && selectable.every((f) => chosen.has(f.path))
 
+  const title = folder.manual_upload
+    ? 'Choose files to upload'
+    : 'Upload files already in this folder'
+
   return (
-    <div className="modal" role="dialog" aria-modal="true" aria-label="Upload files already in this folder">
+    <div className="modal" role="dialog" aria-modal="true" aria-label={title}>
       <div className="modal__box">
         <header className="modal__head">
           <div>
-            <h2 className="modal__title">Upload files already in this folder</h2>
+            <h2 className="modal__title">{title}</h2>
             <p className="modal__sub mono">{folder.path}</p>
           </div>
           <button type="button" className="btn btn--ghost btn--sm" onClick={onClose}>
@@ -169,7 +176,9 @@ export function Backlog({ folder, onClose, onQueued }: Props) {
           {files === null && <p className="panel__empty">Reading the folder…</p>}
           {files?.length === 0 && (
             <p className="panel__empty">
-              Nothing is being held back — every file here arrived after the folder was added.
+              {folder.manual_upload
+                ? 'Nothing is waiting. New files show up here once they have finished recording.'
+                : 'Nothing is being held back — every file here arrived after the folder was added.'}
             </p>
           )}
           {groups.map(([label, rows]) => (

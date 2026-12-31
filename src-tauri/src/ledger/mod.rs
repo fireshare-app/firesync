@@ -153,6 +153,9 @@ pub enum Outcome {
     Requeued,
     /// Known, and deliberately left alone (baseline, or already uploaded).
     Held,
+    /// New, or changed, in a folder that uploads only when asked. It passed
+    /// the rules and is in the backlog until somebody sends it.
+    Waiting,
 }
 
 pub struct Ledger {
@@ -235,9 +238,9 @@ impl Ledger {
         Ok(inserted)
     }
 
-    /// Decide what to do about a file the watcher just settled on.
-    ///
-    /// `verdict` is the rules' answer: `None` to accept, `Some(reason)` to skip.
+    /// `observe_with` for a folder that uploads as files arrive, as most of the
+    /// tests want.
+    #[cfg(test)]
     pub fn observe(
         &self,
         folder_id: &str,
@@ -245,6 +248,23 @@ impl Ledger {
         size: i64,
         mtime: i64,
         verdict: Option<&str>,
+    ) -> Result<Outcome> {
+        self.observe_with(folder_id, path, size, mtime, verdict, None)
+    }
+
+    /// Decide what to do about a file the watcher just settled on.
+    ///
+    /// `verdict` is the rules' answer: `None` to accept, `Some(reason)` to skip.
+    /// With a `hold`, from a folder that uploads only when asked, a file the
+    /// rules accept goes to the backlog for that reason instead of the queue.
+    pub fn observe_with(
+        &self,
+        folder_id: &str,
+        path: &str,
+        size: i64,
+        mtime: i64,
+        verdict: Option<&str>,
+        hold: Option<&str>,
     ) -> Result<Outcome> {
         let conn = self.lock();
         let ts = now();
@@ -258,9 +278,10 @@ impl Ledger {
             .optional()
             .map_err(db_err)?;
 
-        let (state, outcome) = match verdict {
-            Some(_) => (FileState::Skipped, Outcome::Skipped),
-            None => (FileState::Queued, Outcome::Queued),
+        let (state, reason, outcome) = match (verdict, hold) {
+            (Some(_), _) => (FileState::Skipped, verdict, Outcome::Skipped),
+            (None, Some(_)) => (FileState::Baseline, hold, Outcome::Waiting),
+            (None, None) => (FileState::Queued, None, Outcome::Queued),
         };
 
         match existing {
@@ -269,7 +290,7 @@ impl Ledger {
                     "INSERT INTO files
                        (folder_id, path, size, mtime, state, reason, observed_at, updated_at)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
-                    params![folder_id, path, size, mtime, state.as_str(), verdict, ts],
+                    params![folder_id, path, size, mtime, state.as_str(), reason, ts],
                 )
                 .map_err(db_err)?;
                 Ok(outcome)
@@ -285,6 +306,18 @@ impl Ledger {
                     });
                 }
 
+                // Somebody already asked for this one, and its changing before
+                // it got there does not take that back.
+                let asked = matches!(
+                    FileState::from_str(&prev_state),
+                    FileState::Queued | FileState::Uploading | FileState::Failed
+                );
+                let (state, reason, outcome) = match outcome {
+                    Outcome::Waiting if asked => (FileState::Queued, None, Outcome::Requeued),
+                    Outcome::Waiting => (state, reason, Outcome::Waiting),
+                    _ => (state, reason, Outcome::Requeued),
+                };
+
                 // The name was reused with different content. A recorder that
                 // overwrites its output would otherwise be silently swallowed by
                 // the row from last time.
@@ -295,10 +328,10 @@ impl Ledger {
                             check_sum = NULL, chunks_total = NULL, chunks_done = NULL,
                             updated_at = ?5
                       WHERE id = ?6",
-                    params![size, mtime, state.as_str(), verdict, ts, id],
+                    params![size, mtime, state.as_str(), reason, ts, id],
                 )
                 .map_err(db_err)?;
-                Ok(Outcome::Requeued)
+                Ok(outcome)
             }
         }
     }
@@ -422,14 +455,13 @@ impl Ledger {
         Ok(rows)
     }
 
-    /// Files held for review in this folder, by reason, most common first.
-    pub fn held_reasons(&self, folder_id: &str) -> Result<Vec<(String, i64)>> {
+    /// The path of each file held for review in this folder, and why.
+    pub fn held_files(&self, folder_id: &str) -> Result<Vec<(String, String)>> {
         let conn = self.lock();
         let mut stmt = conn
             .prepare(
-                "SELECT reason, COUNT(*) FROM files
-                  WHERE folder_id = ?1 AND state = 'baseline' AND reason IS NOT NULL
-                  GROUP BY reason ORDER BY COUNT(*) DESC",
+                "SELECT path, reason FROM files
+                  WHERE folder_id = ?1 AND state = 'baseline' AND reason IS NOT NULL",
             )
             .map_err(db_err)?;
         let rows = stmt
@@ -946,7 +978,7 @@ mod mark_tests {
     }
 
     #[test]
-    fn held_files_are_counted_by_reason_and_listed_first() {
+    fn held_files_are_told_apart_and_listed_first() {
         let (l, dir) = ledger();
         l.record_baseline("f1", &[("/w/old.mp4".into(), 1, 10)], None).unwrap();
         l.record_baseline(
@@ -956,9 +988,56 @@ mod mark_tests {
         )
         .unwrap();
 
-        assert_eq!(l.held_reasons("f1").unwrap(), vec![("Arrived while paused".to_string(), 2)]);
+        let held = l.held_files("f1").unwrap();
+        assert_eq!(held.len(), 2, "{held:?}");
+        assert!(held.iter().all(|(_, reason)| reason == "Arrived while paused"));
         let order: Vec<String> = l.baseline_files("f1").unwrap().into_iter().map(|r| r.path).collect();
         assert_eq!(order, vec!["/w/new-b.mp4", "/w/new-a.mp4", "/w/old.mp4"]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_held_file_waits_until_it_is_asked_for_and_stays_asked_for() {
+        let (l, dir) = ledger();
+        let see = |size, verdict| {
+            l.observe_with("f1", "/w/a.mp4", size, 1, verdict, Some("Waiting for you")).unwrap()
+        };
+
+        assert_eq!(see(10, None), Outcome::Waiting);
+        assert_eq!(see(10, None), Outcome::Held, "the same event twice is not news");
+        assert!(l.claim(5, &[]).unwrap().is_empty(), "nothing asked for it");
+
+        // Trimmed in place while it waited: still waiting, at its new size.
+        assert_eq!(see(8, None), Outcome::Waiting);
+        assert_eq!(l.baseline_files("f1").unwrap()[0].size, 8);
+
+        assert_eq!(l.promote_baseline("f1", &["/w/a.mp4".into()]).unwrap(), 1);
+        assert_eq!(see(7, None), Outcome::Requeued, "a change does not take back the asking");
+        assert_eq!(l.claim(5, &[]).unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_rule_still_skips_in_a_folder_that_holds() {
+        let (l, dir) = ledger();
+        let outcome =
+            l.observe_with("f1", "/w/a.mp4", 1, 1, Some("Under 5.0 MB"), Some("Waiting for you"));
+        assert_eq!(outcome.unwrap(), Outcome::Skipped);
+        assert!(l.held_files("f1").unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A name reused after an upload is a new clip, and waits like one.
+    #[test]
+    fn a_new_clip_under_an_uploaded_one_s_name_waits() {
+        let (l, dir) = ledger();
+        l.observe("f1", "/w/a.mp4", 10, 1, None).unwrap();
+        let id = l.claim(1, &[]).unwrap()[0].id;
+        l.mark_done(id, None).unwrap();
+
+        let outcome = l.observe_with("f1", "/w/a.mp4", 20, 2, None, Some("Waiting for you"));
+        assert_eq!(outcome.unwrap(), Outcome::Waiting);
+        assert_eq!(l.file(id).unwrap().unwrap().state, FileState::Baseline);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

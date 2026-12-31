@@ -192,6 +192,9 @@ fn ago(now: i64, then: i64) -> String {
 fn folder_line(folder: &WatchedFolder) -> String {
     let mut parts: Vec<String> = Vec::new();
     parts.push(if folder.enabled { "watching".into() } else { "paused".into() });
+    if folder.manual_upload {
+        parts.push("uploads when asked".into());
+    }
     if folder.include_subfolders {
         parts.push("subfolders".into());
     }
@@ -424,6 +427,7 @@ mod tests {
             collection: None,
             tag_ids: Vec::new(),
             watch_mode: crate::config::WatchMode::Auto,
+            manual_upload: false,
         };
         let settings = Settings {
             server_url: Some("https://v.fireshare.net".into()),

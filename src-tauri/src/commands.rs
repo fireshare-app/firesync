@@ -425,6 +425,9 @@ pub struct NewFolder {
     pub collection: Option<String>,
     #[serde(default)]
     pub watch_mode: crate::config::WatchMode,
+    /// Hold new files until somebody uploads them.
+    #[serde(default)]
+    pub manual_upload: bool,
     /// Upload what is already there, instead of leaving it as baseline.
     #[serde(default)]
     pub upload_existing: bool,
@@ -492,6 +495,16 @@ fn tidy_collection(collection: Option<String>) -> Option<String> {
     collection.map(|c| c.trim().to_string()).filter(|c| !c.is_empty())
 }
 
+/// Whether a held file can still be uploaded from where it was seen.
+///
+/// The ledger keeps a row for every path it has seen, so a clip renamed or
+/// deleted while it waited would go on being offered under its old name. Only
+/// said to be gone when its folder is there to look in: one on an unplugged
+/// drive is still waiting.
+fn still_there(folder: &WatchedFolder, path: &str) -> bool {
+    std::path::Path::new(path).exists() || !folder.path.is_dir()
+}
+
 /// Everything a folder card shows about one folder. `present` is what is in
 /// it on disk right now.
 fn summarise(
@@ -518,10 +531,11 @@ fn summarise(
     let collection_gone = matches!(offered, Some((None, true)));
     let counts = state.ledger.counts(&folder.id)?;
     let last_upload_at = state.ledger.last_upload_at(&folder.id)?;
-    let reasons = state.ledger.held_reasons(&folder.id)?;
-    let held = reasons.iter().map(|(_, n)| n).sum();
-    let held_reason = match reasons.as_slice() {
-        [(reason, _)] => Some(reason.clone()),
+    let mut waiting = state.ledger.held_files(&folder.id)?;
+    waiting.retain(|(path, _)| still_there(&folder, path));
+    let held = waiting.len() as i64;
+    let held_reason = match waiting.split_first() {
+        Some(((_, reason), rest)) if rest.iter().all(|(_, r)| r == reason) => Some(reason.clone()),
         _ => None,
     };
     let (availability, problem, scanning) = {
@@ -580,6 +594,7 @@ pub fn list_subfolders(
         collection: None,
         tag_ids: Vec::new(),
         watch_mode: crate::config::WatchMode::Auto,
+        manual_upload: false,
     };
     games::status(&probe, state.options.snapshot().options.as_ref())
 }
@@ -656,6 +671,7 @@ fn probe_folder(path: &str, include_subfolders: bool) -> WatchedFolder {
         tag_ids: Vec::new(),
         collection: None,
         watch_mode: crate::config::WatchMode::Auto,
+        manual_upload: false,
     }
 }
 
@@ -806,6 +822,7 @@ pub async fn add_folder(
         tag_ids: folder.tag_ids,
         collection: tidy_collection(folder.collection),
         watch_mode: folder.watch_mode,
+        manual_upload: folder.manual_upload,
     };
 
     // Snapshot what is already here BEFORE watching, so nothing that predates
@@ -905,6 +922,9 @@ pub struct FolderRules {
     pub collection: Option<String>,
     #[serde(default)]
     pub watch_mode: crate::config::WatchMode,
+    /// Hold new files until somebody uploads them.
+    #[serde(default)]
+    pub manual_upload: bool,
 }
 
 /// Change a folder's rules in place.
@@ -982,6 +1002,7 @@ impl AppState {
         let collection_changed = folder.collection != collection;
         folder.collection = collection;
         folder.watch_mode = rules.watch_mode;
+        folder.manual_upload = rules.manual_upload;
 
         // Turning on subfolders brings in everything already in them, which is
         // exactly the situation of adding a folder: present before, so left alone.
@@ -1522,6 +1543,7 @@ pub fn list_backlog(state: tauri::State<'_, AppState>, folder_id: String) -> Res
         .ledger
         .baseline_files(&folder_id)?
         .into_iter()
+        .filter(|row| still_there(folder, &row.path))
         .map(|row| {
             let path = PathBuf::from(&row.path);
             let excluded =
@@ -1688,6 +1710,7 @@ mod catch_up_tests {
             collection: None,
             tag_ids: Vec::new(),
             watch_mode: crate::config::WatchMode::Auto,
+            manual_upload: false,
         });
         state.save(settings).unwrap();
         World { state, rx, root, clips }
@@ -1830,11 +1853,35 @@ mod catch_up_tests {
             collection: None,
             tag_ids: Vec::new(),
             watch_mode: crate::config::WatchMode::Auto,
+            manual_upload: false,
         }
     }
 
     fn choice(subfolder: &str, game: &str) -> SubfolderGame {
         SubfolderGame { subfolder: subfolder.into(), game: Some(game.into()) }
+    }
+
+    /// A clip renamed while it waited is offered under the name it has now,
+    /// and only that one. On a drive that is away, nothing can be said to have
+    /// gone.
+    #[test]
+    fn a_held_clip_that_was_renamed_or_deleted_is_no_longer_offered() {
+        let w = world(true);
+        w.state.update_folder("f1", FolderRules { manual_upload: true, ..rules() }).unwrap();
+        let folder = w.state.snapshot().folders[0].clone();
+        assert!(folder.manual_upload);
+        let clip = w.clips.join("2026-12-30.mp4");
+        std::fs::write(&clip, b"clip").unwrap();
+        let path = crate::watcher::canonical(&clip).to_string_lossy().to_string();
+        let hold = Some(crate::watcher::WAITING_FOR_YOU);
+        w.state.ledger.observe_with("f1", &path, 4, 0, None, hold).unwrap();
+        assert_eq!(summarise(&w.state, folder.clone(), &[], 1).unwrap().held, 1);
+
+        std::fs::rename(&clip, w.clips.join("ace.mp4")).unwrap();
+        assert_eq!(summarise(&w.state, folder.clone(), &[], 1).unwrap().held, 0);
+
+        std::fs::remove_dir_all(&w.clips).unwrap();
+        assert_eq!(summarise(&w.state, folder, &[], 0).unwrap().held, 1, "away, not gone");
     }
 
     /// Whatever the box says, a folder per game has to see into its subfolders
@@ -2043,6 +2090,7 @@ mod catch_up_tests {
                     collection: None,
                     tag_ids: Vec::new(),
                     watch_mode: crate::config::WatchMode::Auto,
+                    manual_upload: false,
                 },
             )
             .unwrap();
