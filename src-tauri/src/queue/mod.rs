@@ -1314,6 +1314,7 @@ pub(crate) mod tests {
             collection: None,
             tag_ids: Vec::new(),
             watch_mode: crate::config::WatchMode::Auto,
+            manual_upload: false,
         };
 
         let ledger = Arc::new(Ledger::open(&dir.join("l.sqlite")).unwrap());
@@ -2231,6 +2232,7 @@ mod routing_tests {
             collection: None,
             tag_ids: Vec::new(),
             watch_mode: crate::config::WatchMode::Auto,
+            manual_upload: false,
         }
     }
 
@@ -2571,6 +2573,7 @@ mod sorting_tests {
             collection: None,
             tag_ids: Vec::new(),
             watch_mode: crate::config::WatchMode::Auto,
+            manual_upload: false,
         };
         let ledger = Arc::new(Ledger::open(&dir.join("l.sqlite")).unwrap());
         ledger.observe("f1", clip.to_str().unwrap(), 4096, 0, None).unwrap();
@@ -2906,6 +2909,7 @@ mod slot_tests {
             collection: None,
             tag_ids: Vec::new(),
             watch_mode: crate::config::WatchMode::Auto,
+            manual_upload: false,
         };
         let mut settings = Settings { folders: vec![folder], ..Settings::default() };
         settings.server_url = Some(serve(64 << 10, std::time::Duration::from_secs(4)));
@@ -2968,6 +2972,7 @@ mod slot_tests {
             collection: None,
             tag_ids: Vec::new(),
             watch_mode: crate::config::WatchMode::Auto,
+            manual_upload: false,
         };
         let mut settings = Settings { folders: vec![folder], ..Settings::default() };
         // Slow enough that the stop certainly lands mid-upload.

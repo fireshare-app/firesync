@@ -170,6 +170,7 @@ mod tests {
             collection: None,
             tag_ids: Vec::new(),
             watch_mode: crate::config::WatchMode::Auto,
+            manual_upload: false,
         }
     }
 

@@ -21,6 +21,9 @@ use settle::{wait_until_settled, SettleConfig, Settled};
 /// would be started dozens of times for one clip.
 const DEBOUNCE: Duration = Duration::from_secs(2);
 
+/// Why a file is held in a folder that uploads only when asked.
+pub const WAITING_FOR_YOU: &str = "Waiting for you";
+
 type Deb = Debouncer<notify::RecommendedWatcher, RecommendedCache>;
 
 /// What the watcher decided, published to the UI so "why didn't my clip upload"
@@ -395,12 +398,13 @@ pub fn spawn_event_loop<F>(
                 // Same identity the baseline scan used, or the two disagree.
                 let path_str = canonical(&path).to_string_lossy().to_string();
 
-                let outcome = match ledger.observe(
+                let outcome = match ledger.observe_with(
                     &folder_id,
                     &path_str,
                     size as i64,
                     mtime,
                     verdict.as_deref(),
+                    folder.manual_upload.then_some(WAITING_FOR_YOU),
                 ) {
                     Ok(o) => o,
                     Err(e) => {
@@ -525,6 +529,10 @@ mod tests {
 
     /// A folder with two files already in it, watched with a 5 MB floor.
     async fn harness() -> Harness {
+        harness_with(false).await
+    }
+
+    async fn harness_with(manual_upload: bool) -> Harness {
         let dir = std::env::temp_dir().join(format!("firesync-watch-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
 
@@ -552,6 +560,7 @@ mod tests {
             collection: None,
             tag_ids: Vec::new(),
             watch_mode: crate::config::WatchMode::Auto,
+            manual_upload,
         };
 
         let types = SupportedTypes::default();
@@ -666,6 +675,28 @@ mod tests {
         let _ = std::fs::remove_dir_all(&h.dir);
     }
 
+    /// The whole point of uploading by hand: a clip can be given a proper name
+    /// first, and it is the renamed one that is then offered.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_manual_folder_holds_a_new_clip_through_a_rename() {
+        let h = harness_with(true).await;
+        let stamped = h.dir.join("2026-12-30 20-15-33.mp4");
+        write_sized(&stamped, 6 << 20);
+        let first = decision_for(&h, "2026-12-30 20-15-33.mp4", Duration::from_secs(10))
+            .await
+            .expect("a held clip is still decided on");
+        assert_eq!(first.outcome, "waiting");
+
+        std::fs::rename(&stamped, h.dir.join("ace.mp4")).unwrap();
+        let renamed = decision_for(&h, "ace.mp4", Duration::from_secs(10))
+            .await
+            .expect("the renamed clip should be noticed");
+        assert_eq!(renamed.outcome, "waiting");
+        assert!(h.ledger.claim(10, &[]).unwrap().is_empty(), "nothing goes until it is asked for");
+
+        let _ = std::fs::remove_dir_all(&h.dir);
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn a_file_under_the_floor_is_skipped_with_the_reason_kept() {
         let h = harness().await;
@@ -711,6 +742,7 @@ mod tests {
             collection: None,
             tag_ids: Vec::new(),
             watch_mode: crate::config::WatchMode::Auto,
+            manual_upload: false,
         };
         let present = scan_existing(&folder, &SupportedTypes::default());
         reopened.record_baseline(&folder.id, &present, None).unwrap();

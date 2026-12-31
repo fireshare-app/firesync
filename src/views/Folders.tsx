@@ -15,6 +15,7 @@ import { Backlog } from './Backlog'
 import { FolderDialog } from './FolderDialog'
 import {
   asAppError,
+  backlog as backlogApi,
   folders as foldersApi,
   type FolderSummary,
   type UploadEvent,
@@ -94,6 +95,7 @@ export function Folders({ onChanged }: Props) {
   const [error, setError] = useState<string | null>(null)
   const [editing, setEditing] = useState<FolderSummary | 'new' | null>(null)
   const [backlogFor, setBacklogFor] = useState<FolderSummary | null>(null)
+  const [sending, setSending] = useState<string | null>(null)
   const [inFlight, setInFlight] = useState<Record<string, InFlight>>({})
 
   const refresh = useCallback(async () => {
@@ -108,6 +110,28 @@ export function Folders({ onChanged }: Props) {
   useEffect(() => {
     void refresh()
   }, [refresh])
+
+  /**
+   * Queue everything a folder is holding, as its rules stand now. Not the files
+   * that were there when it was added: those are only ever picked by hand.
+   */
+  async function uploadWaiting(folder: FolderSummary) {
+    setSending(folder.id)
+    setError(null)
+    try {
+      const files = await backlogApi.list(folder.id)
+      const ready = files.filter((f) => f.held && !f.excluded).map((f) => f.path)
+      // Held, but every one is now against the folder's rules. The list says
+      // which rule, where a button that did nothing would not.
+      if (ready.length === 0) setBacklogFor(folder)
+      else await backlogApi.queue(folder.id, ready)
+      await refresh()
+    } catch (e) {
+      setError(asAppError(e).message)
+    } finally {
+      setSending(null)
+    }
+  }
 
   // The design shows the file being sent on the card it came from, so progress
   // is tracked per folder here rather than only in the activity feed.
@@ -228,7 +252,11 @@ export function Folders({ onChanged }: Props) {
                   <button
                     type="button"
                     className="iconbtn"
-                    aria-label="Upload files already in this folder"
+                    aria-label={
+                      folder.manual_upload
+                        ? 'Choose files to upload'
+                        : 'Upload files already in this folder'
+                    }
                     onClick={() => setBacklogFor(folder)}
                   >
                     <UploadIcon />
@@ -263,6 +291,11 @@ export function Folders({ onChanged }: Props) {
                       ? 'Images only'
                       : 'Video only'}
                 </span>
+                {folder.manual_upload && (
+                  <span className="tag" title="New files wait here until you upload them">
+                    Uploads when you say so
+                  </span>
+                )}
                 {sizeRule(folder) && <span className="tag">{sizeRule(folder)}</span>}
                 {folder.include_subfolders && !folder.game_from_subfolder && (
                   <span className="tag">Subfolders</span>
@@ -354,14 +387,30 @@ export function Folders({ onChanged }: Props) {
                     <strong>
                       {folder.held} file{folder.held === 1 ? '' : 's'}
                     </strong>{' '}
-                    held for review
-                    {folder.heldReason ? ` (${folder.heldReason.toLowerCase()})` : ''}. They wait for
-                    you rather than uploading on their own.
+                    {folder.manual_upload ? (
+                      <>waiting for you to upload {folder.held === 1 ? 'it' : 'them'}.</>
+                    ) : (
+                      <>
+                        held for review
+                        {folder.heldReason ? ` (${folder.heldReason.toLowerCase()})` : ''}. They wait
+                        for you rather than uploading on their own.
+                      </>
+                    )}
                   </span>
                   <span className="spacer" />
                   <button type="button" className="linkbtn" onClick={() => setBacklogFor(folder)}>
-                    Review
+                    {folder.manual_upload ? 'Choose' : 'Review'}
                   </button>
+                  {folder.manual_upload && (
+                    <button
+                      type="button"
+                      className="btn btn--primary btn--sm"
+                      disabled={away || sending === folder.id}
+                      onClick={() => void uploadWaiting(folder)}
+                    >
+                      {sending === folder.id ? 'Queueing…' : folder.held === 1 ? 'Upload' : 'Upload all'}
+                    </button>
+                  )}
                 </div>
               )}
 

@@ -1,15 +1,13 @@
 ## New
 
-- A folder can take each clip's game from its file name, for a recorder that keeps every game's clips together. Turn on **Each file's name says its game** and say where the game is in the name: "{game} - *" reads "VALORANT - ace.mp4" as VALORANT. * stands for anything and # for one digit
-- Names read from files are matched against your library the way subfolder names are. One that matches nothing holds its clips back until you choose a game for it in the folder's settings, or add it in Fireshare
-- A folder can add every video it uploads to a Fireshare collection. Needs Fireshare 1.10 and an account allowed to manage collections
+- A folder can upload only when you say so. Set **Uploading new files** to **When I say so** in its settings, and new clips wait on the folder's card until you press **Upload all** or choose the ones you want. That leaves time to rename a clip your recorder called by a timestamp
 
-## Improved
+## Fixed
 
-- When Fireshare refuses an upload, Activity shows Fireshare's own reason
+- The Linux AppImage no longer opens a blank window on systems with newer graphics drivers, such as recent Bazzite and Fedora
 
 ## Good to know
 
-- Videos added to a collection that isn't public start private, so they stay out of your public feeds
-- Images aren't added to collections, which hold videos only
-- If a folder's collection is deleted in Fireshare, its videos wait until you choose another collection or none, rather than uploading without it
+- Folders you already have keep uploading on their own until you change them
+- Files that were in a folder when you added it are never sent by **Upload all**. Pick those yourself with **Choose**
+- On Wayland, the AppImage now runs natively instead of through X11

@@ -120,6 +120,11 @@ pub struct WatchedFolder {
     pub collection: Option<String>,
     #[serde(default)]
     pub watch_mode: WatchMode,
+    /// Hold each new file until somebody uploads it, rather than sending it as
+    /// it arrives. For a recorder that names clips by timestamp: the wait is
+    /// the chance to rename one before it goes up under that name.
+    #[serde(default)]
+    pub manual_upload: bool,
 }
 
 /// A subfolder's game, chosen by hand. In a folder that reads games from file
@@ -366,6 +371,7 @@ mod tests {
         assert_eq!(settings.folders.len(), 1);
         assert!(!settings.folders[0].game_from_subfolder, "a folder from before is one game");
         assert!(settings.folders[0].subfolder_games.is_empty());
+        assert!(!settings.folders[0].manual_upload, "a folder from before uploads by itself");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -398,6 +404,7 @@ mod tests {
             collection: None,
             tag_ids: Vec::new(),
             watch_mode: WatchMode::Auto,
+            manual_upload: false,
         });
         save(&dir, &settings).unwrap();
 

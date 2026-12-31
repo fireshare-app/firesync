@@ -72,6 +72,10 @@ turn on **Each file's name says its game** and say where in the name it is. `{ga
 name is matched against your library the way a subfolder's is, and a file named some other way goes
 up without a game.
 
+If you would rather look clips over before they go up, set **Uploading new files** to **When I say
+so**. New clips then wait on the folder's card, so there is time to rename the ones your recorder
+called by a timestamp, and upload when you press **Upload all** or choose just the ones you want.
+
 ![The folder settings, showing the game, a title template with its preview, and tags](docs/screenshots/folder-rules.png)
 
 > **Files already in the folder are left alone.** When you add a folder, whatever is in it is

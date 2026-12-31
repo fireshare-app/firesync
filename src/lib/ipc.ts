@@ -161,6 +161,8 @@ export interface WatchedFolder {
   /** The uuid of the collection every video from this folder is added to. */
   collection: string | null
   watch_mode: WatchMode
+  /** New files are held until somebody uploads them. */
+  manual_upload: boolean
 }
 
 /** What a folder reads file names with until somebody writes their own. */
@@ -284,6 +286,7 @@ export interface FolderRules {
   tagIds?: number[]
   collection?: string | null
   watchMode?: WatchMode
+  manualUpload?: boolean
 }
 
 /** What a file name pattern finds in a folder. */
@@ -314,7 +317,7 @@ export interface NewFolder extends FolderRules {
 export interface Decision {
   folderId: string
   path: string
-  outcome: 'queued' | 'skipped' | 'requeued' | 'unchanged' | 'held'
+  outcome: 'queued' | 'skipped' | 'requeued' | 'unchanged' | 'held' | 'waiting'
   reason: string | null
   size: number
   at: number
