@@ -89,3 +89,25 @@ jobs:
           prerelease: false
           includeUpdaterJson: true
           args: ${{ matrix.args }}
+
+      # An AppImage carrying this runner's libwayland-client opens a blank
+      # window on any system with a newer Mesa: EGL_BAD_PARAMETER, and nothing
+      # is drawn. It has to come from the system it runs on. The Tauri CLI
+      # leaves it out from 2.12; this is here because nothing else would notice
+      # it coming back. The release is still a draft at this point.
+      - name: Check the AppImage leaves Wayland to the system
+        if: matrix.platform == 'ubuntu-22.04'
+        shell: bash
+        run: |
+          set -euo pipefail
+          appimage=$(realpath src-tauri/target/release/bundle/appimage/*.AppImage)
+          chmod +x "$appimage"
+          cd "$(mktemp -d)"
+          "$appimage" --appimage-extract > /dev/null
+          test -d squashfs-root/usr/lib
+          bundled=$(find squashfs-root -name 'libwayland-client.so*')
+          if [ -n "$bundled" ]; then
+            echo "::error::The AppImage bundles libwayland-client, so it will not draw on newer systems. Do not publish this draft."
+            echo "$bundled"
+            exit 1
+          fi
